@@ -15,261 +15,381 @@ GNU General Public License for more details.
 You should have received a copy of the GNU General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """
-import subprocess
+import asyncio
 import json
-import os
 import logging
-from typing import List, Dict, Optional, NamedTuple
-from datetime import datetime
+import os
+import posixpath
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from typing import Callable, List, NamedTuple, Optional, Sequence, Tuple
+
+from . import progress_parser
 
 logger = logging.getLogger(__name__)
 
+# rclone prints "2026/01/02 03:04:05 ERROR : msg" on stderr when not using JSON logs.
+_LOG_PREFIX = re.compile(r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} (?:[A-Z]+\s*:\s*)?")
+# Stats lines can be long when many files are in flight.
+_STREAM_LIMIT = 4 * 1024 * 1024
+
+
+def cache_dir() -> str:
+    """Directory for logs and temporary files (never the user's working directory)."""
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    path = os.path.join(base, "rclone-commander")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+class RcloneError(Exception):
+    """An rclone command failed. ``str(err)`` is the most useful error line."""
+
+    def __init__(self, message: str, returncode: int = 1, stderr: str = ""):
+        super().__init__(message)
+        self.returncode = returncode
+        self.stderr = stderr
+
 
 class FileEntry(NamedTuple):
-    """Represents a file or directory entry."""
+    """A file or directory in a listing."""
     name: str
-    path: str
     size: int
-    modified: str
     is_dir: bool
-    mime_type: str = ""
+
+
+# ---------------------------------------------------------------------------
+# Path helpers (rclone paths always use "/")
+# ---------------------------------------------------------------------------
+
+def is_root(path: str) -> bool:
+    """True for the top of a remote ("") or of the local filesystem ("/")."""
+    return path in ("", "/")
+
+
+def join_path(base: str, name: str) -> str:
+    if not name:
+        return base
+    if not base:
+        return name
+    return posixpath.join(base, name)
+
+
+def parent_path(path: str) -> str:
+    """Path one level up. Absolute paths stop at "/", relative ones at ""."""
+    if is_root(path):
+        return path
+    stripped = path.rstrip("/")
+    parent = posixpath.dirname(stripped)
+    if stripped.startswith("/"):
+        return parent or "/"
+    return parent
 
 
 def format_size(size: int, is_dir: bool = False) -> str:
-    """Format file size in human-readable format."""
+    """Human-readable size: ``512 B``, ``1.5 KB`` ... ``2.0 PB``."""
     if is_dir:
         return "<DIR>"
-
-    for unit in ['B', 'KB', 'MB', 'GB', 'TB']:
-        if size < 1024.0:
-            return f"{size:.1f}{unit}"
-        size /= 1024.0
-    return f"{size:.1f}PB"
-
-
-def run_rclone_command(rclone_path: str, config_path: Optional[str], args: List[str], extra_flags: str = "") -> subprocess.CompletedProcess:
-    """Run an rclone command."""
-    cmd = [rclone_path]
-    if config_path:
-        cmd.extend(['--config', config_path])
-
-    # Add extra flags if provided
-    if extra_flags:
-        # Split by whitespace to handle multiple flags
-        cmd.extend(extra_flags.split())
-
-    cmd.extend(args)
-
-    # Log the full command for debugging
-    logger.debug("=" * 80)
-    logger.debug("🚀 EXECUTING RCLONE COMMAND:")
-    logger.debug(f"   {' '.join(cmd)}")
-    logger.debug("=" * 80)
-
-    result = subprocess.run(cmd, capture_output=True, text=True)
-
-    # Log the result
-    logger.debug(f"   Return code: {result.returncode}")
-    if result.stdout:
-        logger.debug(f"   stdout: {result.stdout[:500]}")  # First 500 chars
-    if result.stderr:
-        logger.debug(f"   stderr: {result.stderr[:500]}")  # First 500 chars
-    logger.debug("=" * 80)
-
-    return result
+    if size < 0:
+        return "?"
+    if size < 1024:
+        return f"{size} B"
+    value = float(size)
+    for unit in ("KB", "MB", "GB", "TB"):
+        value /= 1024.0
+        if value < 1024.0:
+            return f"{value:.1f} {unit}"
+    return f"{value / 1024.0:.1f} PB"
 
 
-def list_directory(rclone_path: str, config_path: Optional[str], remote: str, path: str = "", extra_flags: str = "") -> List[FileEntry]:
-    """List files and directories in a remote path.
+def format_speed(bytes_per_sec: float) -> str:
+    return f"{format_size(int(bytes_per_sec))}/s"
 
-    All remotes including 'local' are now handled uniformly through rclone.
-    Ensure [local] is configured in your rclone.conf as type=local.
-    """
 
-    remote_path = f"{remote}:{path}" if path else f"{remote}:"
+def _error_from_stderr(stderr: str, fallback: str) -> str:
+    """Pick the most informative line from rclone's stderr."""
+    lines = [ln.strip() for ln in stderr.splitlines() if ln.strip()]
+    best = ""
+    for line in lines:
+        parsed = progress_parser.parse_log_line(line)
+        if parsed is not None:
+            if parsed.level in ("error", "critical") or (parsed.level == "notice" and "Failed" in parsed.msg):
+                best = parsed.msg
+            continue
+        if "ERROR" in line or "Failed" in line or "CRITICAL" in line:
+            best = _LOG_PREFIX.sub("", line)
+    if not best and lines:
+        best = _LOG_PREFIX.sub("", lines[-1])
+    return best or fallback
 
-    result = run_rclone_command(rclone_path, config_path, [
-        'lsjson',
-        '--no-mimetype',
-        '--no-modtime',
-        remote_path
-    ], extra_flags)
 
-    if result.returncode != 0:
-        return []
+# ---------------------------------------------------------------------------
+# Transfers
+# ---------------------------------------------------------------------------
 
-    try:
-        entries = json.loads(result.stdout)
-        return [
-            FileEntry(
-                name=entry.get('Name', ''),
-                path=entry.get('Path', ''),
-                size=entry.get('Size', 0),
-                modified=entry.get('ModTime', ''),
-                is_dir=entry.get('IsDir', False),
-                mime_type=entry.get('MimeType', '')
+@dataclass
+class TransferResult:
+    returncode: int
+    cancelled: bool
+    error: str = ""
+    stats: Optional[progress_parser.ProgressData] = None
+
+    @property
+    def ok(self) -> bool:
+        return self.returncode == 0 and not self.cancelled
+
+
+class Transfer:
+    """A running ``rclone copy``/``move`` that reports JSON stats as it goes."""
+
+    def __init__(self, cmd: List[str], cleanup: Sequence[str] = ()):
+        self.cmd = cmd
+        self._cleanup = list(cleanup)
+        self.process: Optional[asyncio.subprocess.Process] = None
+        self.cancelled = False
+
+    async def run(self, on_progress: Optional[Callable[[progress_parser.ProgressData], None]] = None) -> TransferResult:
+        logger.debug("transfer: %s", shlex.join(self.cmd))
+        last_stats: Optional[progress_parser.ProgressData] = None
+        last_error = ""
+        tail: List[str] = []
+        try:
+            self.process = await asyncio.create_subprocess_exec(
+                *self.cmd,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+                limit=_STREAM_LIMIT,
+                start_new_session=True,  # Ctrl+C in the TUI must not reach rclone directly
             )
-            for entry in entries
-        ]
-    except json.JSONDecodeError:
-        return []
+            assert self.process.stderr is not None
+            while True:
+                raw = await self.process.stderr.readline()
+                if not raw:
+                    break
+                line = raw.decode(errors="replace")
+                parsed = progress_parser.parse_log_line(line)
+                if parsed is None:
+                    if line.strip():
+                        tail = (tail + [line.strip()])[-20:]
+                    continue
+                if parsed.stats is not None:
+                    last_stats = parsed.stats
+                    if on_progress:
+                        on_progress(parsed.stats)
+                elif parsed.level in ("error", "critical"):
+                    last_error = parsed.msg
+            returncode = await self.process.wait()
+        except FileNotFoundError:
+            return TransferResult(127, False, f"rclone not found: {self.cmd[0]}")
+        except asyncio.CancelledError:
+            if self.process is not None and self.process.returncode is None:
+                try:
+                    self.process.kill()
+                except ProcessLookupError:
+                    pass
+            raise
+        finally:
+            for path in self._cleanup:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
 
+        error = ""
+        if returncode != 0 and not self.cancelled:
+            error = last_error or _error_from_stderr("\n".join(tail), f"rclone exited with code {returncode}")
+        logger.debug("transfer finished rc=%s cancelled=%s error=%s", returncode, self.cancelled, error)
+        return TransferResult(returncode, self.cancelled, error, last_stats)
 
-def copy_file(rclone_path: str, config_path: Optional[str], source: str, dest: str, extra_flags: str = "") -> bool:
-    """Copy a file or directory using rclone."""
-    logger.debug(f"copy_file: source='{source}', dest='{dest}'")
-
-    result = run_rclone_command(rclone_path, config_path, ['copy', source, dest], extra_flags)
-    logger.debug(f"copy_file: rclone returncode={result.returncode}")
-    if result.returncode != 0:
-        logger.debug(f"copy_file: stderr={result.stderr}")
-    return result.returncode == 0
-
-
-def move_file(rclone_path: str, config_path: Optional[str], source: str, dest: str, extra_flags: str = "") -> bool:
-    """Move a file or directory using rclone."""
-    logger.debug(f"move_file: source='{source}', dest='{dest}'")
-
-    result = run_rclone_command(rclone_path, config_path, ['move', source, dest], extra_flags)
-    logger.debug(f"move_file: rclone returncode={result.returncode}")
-    if result.returncode != 0:
-        logger.debug(f"move_file: stderr={result.stderr}")
-    return result.returncode == 0
-
-
-def delete_file(rclone_path: str, config_path: Optional[str], path: str, is_dir: bool = False, extra_flags: str = "") -> bool:
-    """Delete a file or directory using rclone."""
-    logger.debug(f"delete_file: path='{path}', is_dir={is_dir}")
-
-    cmd = ['purge', path] if is_dir else ['delete', path]
-    result = run_rclone_command(rclone_path, config_path, cmd, extra_flags)
-    logger.debug(f"delete_file: rclone returncode={result.returncode}")
-    if result.returncode != 0:
-        logger.debug(f"delete_file: stderr={result.stderr}")
-    return result.returncode == 0
-
-
-def make_directory(rclone_path: str, config_path: Optional[str], path: str, extra_flags: str = "") -> bool:
-    """Create a directory."""
-    result = run_rclone_command(rclone_path, config_path, ['mkdir', path], extra_flags)
-    return result.returncode == 0
-
-
-def get_directory_size(rclone_path: str, config_path: Optional[str], path: str, extra_flags: str = "") -> Optional[Dict]:
-    """Get size information for a directory using rclone size --json."""
-    logger.debug(f"get_directory_size: path='{path}'")
-
-    result = run_rclone_command(rclone_path, config_path, ['size', '--json', path], extra_flags)
-    logger.debug(f"get_directory_size: rclone returncode={result.returncode}")
-
-    if result.returncode != 0:
-        logger.debug(f"get_directory_size: stderr={result.stderr}")
-        return None
-
-    try:
-        size_info = json.loads(result.stdout)
-        logger.debug(f"get_directory_size: count={size_info.get('count')}, bytes={size_info.get('bytes')}")
-        return size_info
-    except json.JSONDecodeError as e:
-        logger.debug(f"get_directory_size: JSON decode error={e}")
-        return None
-
-
-def cleanup_old_logs(logs_dir: str = "logs", keep_count: int = 5) -> None:
-    """Clean up old rclone log files, keeping only the most recent ones.
-
-    Args:
-        logs_dir: Directory containing log files
-        keep_count: Number of most recent log files to keep
-    """
-    try:
-        if not os.path.exists(logs_dir):
+    def cancel(self) -> None:
+        """Ask rclone to stop (SIGINT lets it clean up), then force-kill after 3 s."""
+        self.cancelled = True
+        proc = self.process
+        if proc is None or proc.returncode is not None:
+            return
+        try:
+            proc.send_signal(signal.SIGINT)
+        except ProcessLookupError:
             return
 
-        # Get all .log files in the directory
-        log_files = []
-        for filename in os.listdir(logs_dir):
-            if filename.endswith('.log'):
-                filepath = os.path.join(logs_dir, filename)
-                # Get modification time
-                mtime = os.path.getmtime(filepath)
-                log_files.append((filepath, mtime))
+        def _force_kill() -> None:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
 
-        # Sort by modification time (newest first)
-        log_files.sort(key=lambda x: x[1], reverse=True)
-
-        # Delete all but the most recent keep_count files
-        for filepath, _ in log_files[keep_count:]:
-            try:
-                os.remove(filepath)
-                logger.debug(f"Deleted old log file: {filepath}")
-            except Exception as e:
-                logger.error(f"Failed to delete log file {filepath}: {e}")
-
-    except Exception as e:
-        logger.error(f"Error cleaning up log files: {e}")
+        try:
+            asyncio.get_running_loop().call_later(3.0, _force_kill)
+        except RuntimeError:
+            _force_kill()
 
 
-def run_rclone_with_progress(
-    rclone_path: str,
-    config_path: Optional[str],
-    args: List[str],
-    extra_flags: str = "",
-    stats_interval: str = "1s"
-) -> tuple[subprocess.Popen, str]:
-    """Run an rclone command with progress logging.
+# ---------------------------------------------------------------------------
+# rclone command runner
+# ---------------------------------------------------------------------------
 
-    Args:
-        rclone_path: Path to rclone executable
-        config_path: Path to rclone config file
-        args: Command arguments
-        extra_flags: Extra flags to pass to rclone
-        stats_interval: Stats update interval (e.g., "1s", "500ms")
+class Rclone:
+    """Runs rclone with the configured binary, config file and extra flags."""
 
-    Returns:
-        Tuple of (process, log_file_path)
-    """
-    # Create logs directory if it doesn't exist
-    logs_dir = "logs"
-    os.makedirs(logs_dir, exist_ok=True)
+    def __init__(self, rclone_path: str = "rclone", config_path: Optional[str] = None,
+                 extra_flags: str = "", local_configured: bool = True):
+        self.rclone_path = rclone_path
+        self.config_path = config_path
+        try:
+            self.extra_flags = shlex.split(extra_flags) if extra_flags else []
+        except ValueError as exc:
+            logger.warning("Ignoring invalid extra_rclone_flags %r: %s", extra_flags, exc)
+            self.extra_flags = []
+        # When rclone.conf has no [local] remote we pass plain paths, which rclone
+        # treats as the local filesystem anyway.
+        self.local_configured = local_configured
 
-    # Generate unique log filename with timestamp
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    operation = args[0] if args else "operation"
-    log_filename = f"rclone_{operation}_{timestamp}.log"
-    log_path = os.path.join(logs_dir, log_filename)
+    # -- helpers ------------------------------------------------------------
+    def is_available(self) -> bool:
+        return shutil.which(self.rclone_path) is not None or os.path.isfile(self.rclone_path)
 
-    cmd = [rclone_path]
-    if config_path:
-        cmd.extend(['--config', config_path])
+    def spec(self, remote: str, path: str = "") -> str:
+        """The rclone argument for ``path`` on ``remote``."""
+        if remote == "local" and not self.local_configured:
+            return path or "/"
+        return f"{remote}:{path}"
 
-    # Add extra flags if provided
-    if extra_flags:
-        cmd.extend(extra_flags.split())
+    def _base(self, extra: bool = True) -> List[str]:
+        cmd = [self.rclone_path]
+        if self.config_path:
+            cmd += ["--config", self.config_path]
+        if extra:
+            cmd += self.extra_flags
+        return cmd
 
-    # Add progress-specific flags
-    cmd.extend([
-        '--stats', stats_interval,
-        '--log-file', log_path,
-        '--log-level', 'INFO',
-        '--no-update-modtime'  # Prevent unnecessary updates
-    ])
+    async def run(self, args: Sequence[str], extra: bool = True) -> str:
+        """Run rclone and return stdout, raising RcloneError on failure."""
+        cmd = self._base(extra) + list(args)
+        logger.debug("rclone: %s", shlex.join(cmd))
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
+        except FileNotFoundError:
+            raise RcloneError(f"rclone not found: {self.rclone_path}", 127)
+        try:
+            stdout, stderr = await proc.communicate()
+        except asyncio.CancelledError:
+            # e.g. the user navigated elsewhere while a slow listing was running
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            raise
+        err_text = stderr.decode(errors="replace")
+        if proc.returncode != 0:
+            message = _error_from_stderr(err_text, f"rclone {args[0]} failed")
+            logger.debug("rclone failed rc=%s: %s", proc.returncode, message)
+            raise RcloneError(message, proc.returncode or 1, err_text)
+        return stdout.decode(errors="replace")
 
-    cmd.extend(args)
+    def run_sync(self, args: Sequence[str], extra: bool = False) -> subprocess.CompletedProcess:
+        cmd = self._base(extra) + list(args)
+        logger.debug("rclone (sync): %s", shlex.join(cmd))
+        return subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
 
-    # Log the full command for debugging
-    logger.debug("=" * 80)
-    logger.debug("🚀 EXECUTING RCLONE COMMAND WITH PROGRESS:")
-    logger.debug(f"   {' '.join(cmd)}")
-    logger.debug(f"   Log file: {log_path}")
-    logger.debug("=" * 80)
+    # -- operations ---------------------------------------------------------
+    async def list_directory(self, remote: str, path: str) -> List[FileEntry]:
+        out = await self.run(["lsjson", "--no-mimetype", "--no-modtime", self.spec(remote, path)])
+        try:
+            items = json.loads(out or "[]")
+        except json.JSONDecodeError as exc:
+            raise RcloneError(f"Could not parse rclone output: {exc}")
+        return [
+            FileEntry(name=item.get("Name", ""), size=int(item.get("Size", 0) or 0), is_dir=bool(item.get("IsDir")))
+            for item in items
+        ]
 
-    # Start the process in the background
-    process = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True
-    )
+    async def mkdir(self, remote: str, path: str) -> None:
+        await self.run(["mkdir", self.spec(remote, path)])
 
-    return process, log_path
+    async def delete(self, remote: str, path: str, is_dir: bool) -> None:
+        if is_dir:
+            await self.run(["purge", self.spec(remote, path)])
+        else:
+            await self.run(["deletefile", self.spec(remote, path)])
+
+    async def rmdir_quiet(self, remote: str, path: str) -> None:
+        """Remove an (empty) directory, ignoring errors."""
+        try:
+            await self.run(["rmdir", self.spec(remote, path)])
+        except RcloneError:
+            pass
+
+    async def moveto(self, remote: str, src: str, dst: str) -> None:
+        await self.run(["moveto", self.spec(remote, src), self.spec(remote, dst)])
+
+    async def size(self, remote: str, path: str) -> Tuple[int, int]:
+        """Return (file count, total bytes) for a path."""
+        out = await self.run(["size", "--json", self.spec(remote, path)])
+        try:
+            info = json.loads(out)
+        except json.JSONDecodeError as exc:
+            raise RcloneError(f"Could not parse rclone output: {exc}")
+        return int(info.get("count", 0)), int(info.get("bytes", 0))
+
+    async def find_partials(self, remote: str, path: str, recursive: bool) -> List[str]:
+        """Find rclone ``*.partial`` leftovers below ``path``; returns paths relative to the remote."""
+        args = ["lsjson", "--files-only", "--no-mimetype", "--no-modtime", "--include", "*.partial"]
+        if recursive:
+            args.append("-R")
+        try:
+            out = await self.run(args + [self.spec(remote, path)], extra=False)
+            items = json.loads(out or "[]")
+        except (RcloneError, json.JSONDecodeError):
+            return []
+        return [join_path(path, item.get("Path", "")) for item in items if item.get("Path")]
+
+    def transfer(self, op: str, src: str, dst: str, files: Optional[Sequence[str]] = None,
+                 stats_interval: str = "1s", extra_args: Sequence[str] = ()) -> Transfer:
+        """Build a copy/move Transfer. With ``files``, only those names in ``src`` are transferred."""
+        cmd = self._base() + [
+            op, src, dst,
+            "--use-json-log",
+            "--log-level", "INFO",
+            "--stats", stats_interval,
+            "--stats-log-level", "NOTICE",
+        ] + list(extra_args)
+        cleanup: List[str] = []
+        if files:
+            fd, list_path = tempfile.mkstemp(prefix="files-", suffix=".txt", dir=cache_dir())
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(files) + "\n")
+            cmd += ["--files-from-raw", list_path]
+            cleanup.append(list_path)
+        return Transfer(cmd, cleanup)
+
+    # -- config -------------------------------------------------------------
+    def listremotes(self) -> List[Tuple[str, str]]:
+        """Configured remotes as (name, type), via ``rclone listremotes --long``."""
+        try:
+            result = self.run_sync(["listremotes", "--long"])
+        except FileNotFoundError:
+            return []
+        if result.returncode != 0:
+            logger.debug("listremotes failed: %s", result.stderr)
+            return []
+        remotes = []
+        for line in result.stdout.splitlines():
+            if ":" not in line:
+                continue
+            name, _, rtype = line.partition(":")
+            remotes.append((name.strip(), rtype.strip()))
+        return remotes

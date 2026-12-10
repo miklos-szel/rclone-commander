@@ -1,2 +1,2 @@
-textual>=0.47.0
-configparser>=6.0.0
+textual>=1.0.0
+rich>=13.0.0
