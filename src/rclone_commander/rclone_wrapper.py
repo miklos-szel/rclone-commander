@@ -187,6 +187,13 @@ class Transfer:
             returncode = await self.process.wait()
         except FileNotFoundError:
             return TransferResult(127, False, f"rclone not found: {self.cmd[0]}")
+        except asyncio.CancelledError:
+            if self.process is not None and self.process.returncode is None:
+                try:
+                    self.process.kill()
+                except ProcessLookupError:
+                    pass
+            raise
         finally:
             for path in self._cleanup:
                 try:
@@ -235,7 +242,11 @@ class Rclone:
                  extra_flags: str = "", local_configured: bool = True):
         self.rclone_path = rclone_path
         self.config_path = config_path
-        self.extra_flags = shlex.split(extra_flags) if extra_flags else []
+        try:
+            self.extra_flags = shlex.split(extra_flags) if extra_flags else []
+        except ValueError as exc:
+            logger.warning("Ignoring invalid extra_rclone_flags %r: %s", extra_flags, exc)
+            self.extra_flags = []
         # When rclone.conf has no [local] remote we pass plain paths, which rclone
         # treats as the local filesystem anyway.
         self.local_configured = local_configured
@@ -328,10 +339,13 @@ class Rclone:
     async def size(self, remote: str, path: str) -> Tuple[int, int]:
         """Return (file count, total bytes) for a path."""
         out = await self.run(["size", "--json", self.spec(remote, path)])
-        info = json.loads(out)
+        try:
+            info = json.loads(out)
+        except json.JSONDecodeError as exc:
+            raise RcloneError(f"Could not parse rclone output: {exc}")
         return int(info.get("count", 0)), int(info.get("bytes", 0))
 
-    async def find_partials(self, remote: str, path: str, recursive: bool, name_prefix: str = "") -> List[str]:
+    async def find_partials(self, remote: str, path: str, recursive: bool) -> List[str]:
         """Find rclone ``*.partial`` leftovers below ``path``; returns paths relative to the remote."""
         args = ["lsjson", "--files-only", "--no-mimetype", "--no-modtime", "--include", "*.partial"]
         if recursive:
@@ -341,13 +355,7 @@ class Rclone:
             items = json.loads(out or "[]")
         except (RcloneError, json.JSONDecodeError):
             return []
-        found = []
-        for item in items:
-            rel = item.get("Path", "")
-            if name_prefix and not posixpath.basename(rel).startswith(name_prefix + "."):
-                continue
-            found.append(join_path(path, rel))
-        return found
+        return [join_path(path, item.get("Path", "")) for item in items if item.get("Path")]
 
     def transfer(self, op: str, src: str, dst: str, files: Optional[Sequence[str]] = None,
                  stats_interval: str = "1s", extra_args: Sequence[str] = ()) -> Transfer:

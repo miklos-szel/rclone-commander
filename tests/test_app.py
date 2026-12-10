@@ -251,3 +251,52 @@ async def test_remote_picker(tree, isolated_env):
         assert app.left_panel.remote == "myalias"
         assert app.left_panel.border_title == "myalias:/"
         assert not app.left_panel.has_parent
+
+
+async def test_mkdir_strips_leading_slash(tree):
+    left, _ = tree
+    app = make_app(left)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(pilot, app)
+        await pilot.press("f7")
+        await pilot.pause()
+        await pilot.press("/", "enter")
+        await settle(pilot, app)
+
+        await pilot.press("f7")
+        await pilot.pause()
+        await pilot.press(*"/nested", "enter")
+        await settle(pilot, app)
+        assert (left / "nested").is_dir()
+        assert app.left_panel.current_entry.name == "nested"
+
+
+async def test_same_directory_copy_with_trailing_slash_is_refused(tree):
+    left, _ = tree
+    app = make_app(left, confirm_copy=False)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(pilot, app)
+        await open_right(pilot, app, str(left) + "/")
+        await pilot.press("f5")
+        await settle(pilot, app)
+        assert not app._busy
+        assert sorted(p.name for p in left.iterdir()) == [".hidden", "[weird] name.txt", "b.txt", "dir1"]
+
+
+async def test_swap_panels_and_dir_size(tree):
+    left, right = tree
+    app = make_app(left)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(pilot, app)
+        await open_right(pilot, app, right)
+        panel = app.left_panel
+        panel.move_cursor(row=panel.row_of("dir1"))
+        await pilot.press("f3")
+        await settle(pilot, app)
+        assert panel.get_row_at(panel.row_of("dir1"))[1].plain == "1 B"
+
+        await pilot.press("ctrl+u")
+        await settle(pilot, app)
+        assert app.left_panel.path == str(right)
+        assert app.right_panel.path == str(left)
+        assert app.active_panel is app.right_panel

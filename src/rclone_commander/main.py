@@ -17,6 +17,7 @@ You should have received a copy of the GNU General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """
 import argparse
+import asyncio
 import logging
 import os
 import sys
@@ -856,11 +857,17 @@ class RcloneCommander(App):
             self.exit()
             return
 
-        def answer(yes: Optional[bool]) -> None:
+        async def answer(yes: Optional[bool]) -> None:
             if yes:
                 self._cancel_requested = True
                 if self._transfer:
                     self._transfer.cancel()
+                    proc = self._transfer.process
+                    if proc is not None and proc.returncode is None:
+                        try:
+                            await asyncio.wait_for(proc.wait(), timeout=3.5)
+                        except asyncio.TimeoutError:
+                            pass
                 self.exit()
 
         self.push_screen(ConfirmModal("Quit", Text("An operation is still running. Cancel it and quit?"),
@@ -897,12 +904,16 @@ class RcloneCommander(App):
         async def create(name: Optional[str]) -> None:
             if not name:
                 return
-            try:
-                await self.rclone.mkdir(panel.remote, join_path(panel.path, name))
-            except RcloneError as err:
-                self.notify(str(err), title=f"Cannot create {name}", severity="error")
+            clean = name.strip("/")
+            if not clean:
+                self.notify("Invalid directory name.", severity="warning")
                 return
-            panel.load(focus=name.strip("/").split("/")[0], keep_state=True)
+            try:
+                await self.rclone.mkdir(panel.remote, join_path(panel.path, clean))
+            except RcloneError as err:
+                self.notify(str(err), title=f"Cannot create {clean}", severity="error")
+                return
+            panel.load(focus=clean.split("/")[0], keep_state=True)
 
         self.push_screen(InputModal("Create directory", placeholder="Directory name"), create)
 
@@ -1007,7 +1018,7 @@ class RcloneCommander(App):
         entries = src.get_selected_entries()
         if not entries:
             return
-        if src.remote == dst.remote and src.path == dst.path:
+        if src.remote == dst.remote and src.path.rstrip("/") == dst.path.rstrip("/"):
             self.notify("Source and destination are the same directory.", severity="warning")
             return
 
