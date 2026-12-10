@@ -8,261 +8,181 @@ A dual-pane TUI (Text User Interface) file manager for rclone.
 
 ## Features
 
-- **Dual-pane interface** - Navigate two locations simultaneously
-- **Parallel file transfers** - Transfer up to 6 files at once with individual progress bars
-- **Real-time progress** - Global and per-file transfer statistics (bytes, speed, ETA)
-- **Multi-select support** - Select multiple files/directories with Space or Insert
-- **File operations** - Copy (F5), Move (F6), Delete (F8) with live progress tracking
-- **Arrow key navigation** - Navigate directories with cursor memory
-- **Smart features** - Auto-refresh, partial file cleanup, right-aligned file sizes
-- **Color terminal support** - Rich colored interface with visual selection feedback
-- **Fully configurable** - All settings, key bindings, and colors customizable
-- **Remote support** - Works with all rclone remotes
-- **Local filesystem support** - Unified local/remote access via rclone
+- **Dual-pane interface** – browse two locations (local or any rclone remote) side by side
+- **Parallel transfers** – all selected files go to rclone in one batch, so `--transfers N` really runs N at once
+- **Live progress** – overall and per-file progress bars with size, speed and ETA; cancel any time with Esc
+- **Multi-select** – Space/Insert, Shift+Up/Down, select all, invert selection
+- **File operations** – copy (F5), move (F6), rename (F2), make directory (F7), delete (F8), directory size (F3)
+- **Never blocks** – listings and operations run in the background; slow remotes show a spinner
+- **Clear feedback** – errors from rclone are shown as notifications; panel footers show item counts and selection size
+- **Type-ahead search** – `/` jumps to matching names as you type
+- **Mouse support**, hidden-file toggle, panel swap, configurable keys
 
 ## Installation
 
-prerequisities:
-- rclone installed and setup
+Prerequisite: [rclone](https://rclone.org/install/) installed and configured (`rclone config`).
 
+```bash
+pipx install rclone-commander         # recommended
+# or
+pip install --user rclone-commander
 ```
-pip install rclone-commander
+
+From a source checkout:
+
+```bash
+make install      # creates ./venv and installs into it
+make dev          # editable install + test tools
 ```
-or 
+
+### Adding rclone-commander to your PATH
+
+If your shell says `rclone-commander: command not found` after installing, the directory pip
+put the script in isn't on your `PATH`. Add it to `~/.bash_profile` (bash; use `~/.zshrc` for
+zsh) and open a new terminal or `source` the file:
+
+| Installed with | Add this line to `~/.bash_profile` |
+|---|---|
+| `pipx install` | run `pipx ensurepath` once, or `export PATH="$HOME/.local/bin:$PATH"` |
+| `pip install --user` (Linux) | `export PATH="$HOME/.local/bin:$PATH"` |
+| `pip install --user` (macOS) | `export PATH="$(python3 -m site --user-base)/bin:$PATH"` |
+| `make install` / venv | `export PATH="/path/to/rclone-commander/venv/bin:$PATH"` |
+
+For example, for a `pip install --user` on macOS:
+
+```bash
+echo 'export PATH="$(python3 -m site --user-base)/bin:$PATH"' >> ~/.bash_profile
+source ~/.bash_profile
 ```
-apt/brew/yum install pipx
-pipx install rclone-commander
+
+`make path` prints the exact line for a source checkout. To find where pip put the script,
+run `python3 -m pip show -f rclone-commander | grep bin/`.
+
+## Usage
+
+```bash
+rclone-commander                 # left: local, right: first remote (or config defaults)
+rclone-commander local gdrive    # choose the left and right remotes
+rclone-commander --debug         # write ~/.cache/rclone-commander/debug.log
 ```
+
+## Key bindings
+
+| Key | Action |
+|---|---|
+| Up/Down | Move cursor |
+| Left/Right | Scroll half a screen |
+| Home/End, PgUp/PgDn | Jump |
+| Enter / click | Open directory (or `..`) |
+| Backspace | Parent directory (cursor lands on the directory you left) |
+| Tab | Switch panel |
+| Space / Insert | Toggle selection and move down |
+| Shift+Up / Shift+Down | Toggle selection and move |
+| Ctrl+A | Select all |
+| `*` | Invert selection |
+| `.` | Show/hide hidden files |
+| `/` | Type-ahead search (Enter keeps, Esc returns) |
+| F2 | Rename |
+| F3 | Directory size (shown in the size column) |
+| F5 | Copy to the other panel |
+| F6 | Move to the other panel |
+| F7 | Make directory |
+| F8 / Delete | Delete (confirmation defaults to Cancel) |
+| F10 | Choose remote for this panel |
+| Ctrl+U | Swap panels |
+| Ctrl+R | Refresh panel |
+| Esc | Cancel a running operation |
+| Q | Quit (asks first if an operation is running) |
+
+With nothing selected, operations apply to the item under the cursor. Selections are cleared
+after a successful copy or move. Selected directories are shown black on blue, selected files
+black on white.
 
 ## Configuration
 
-rclone-commander includes a default configuration file bundled with the package. You can customize settings by creating your own config file.
-
-**Config file locations** (in priority order):
-1. `~/.config/rclone-commander/rclone-commander.ini` - User-specific config (recommended for customization)
-
-### General Settings
+The bundled defaults live in the package (`rclone_commander/config/rclone-commander.ini`).
+Put only the settings you want to change into
+`~/.config/rclone-commander/rclone-commander.ini`; they are applied on top of the defaults.
 
 ```ini
 [General]
-# Default remote for left panel (leave empty for local)
-default_left_remote =
-# Default remote for right panel (leave empty for first from rclone.conf)
-default_right_remote =
-# Default starting path for local remote (leave empty for home directory, use / for root)
-local_default_path =
-# Application title
-app_title = Rclone Commander
-# Extra rclone flags for all operations
+default_left_remote =          # empty = local
+default_right_remote =         # empty = first remote from rclone.conf
+local_default_path =           # empty = home directory, / = filesystem root
 extra_rclone_flags = --transfers 6 --checkers 6
-# Internal flag: whether user has been prompted about adding [local] remote (do not modify)
-local_remote_prompted = false
-```
+debug = false
 
-**Default Panel Behavior:**
-- **Left panel**: Defaults to `local` filesystem
-- **Right panel**: Defaults to first remote from `rclone.conf`
-- **Local starting path**:
-  - Empty (`local_default_path =`) - Starts at user's home directory
-  - Root (`local_default_path = /`) - Starts at filesystem root, allows browsing entire system
-  - Custom (`local_default_path = /path/to/dir`) - Starts at specified directory
-
-### Display Settings
-
-```ini
 [Display]
-# Color scheme: dark, light, or auto
-color_scheme = dark
-# Show hidden files
 show_hidden = true
-# File size format: auto, bytes, KB, MB, GB
-size_format = auto
-# Border styles
-border_style = solid
-active_border_color = accent
-inactive_border_color = primary
-```
 
-### Behavior Settings
-
-```ini
 [Behavior]
-# Confirmation prompts
+confirm_copy = true
+confirm_move = true
 confirm_delete = true
-confirm_overwrite = true
-# Follow symbolic links
-follow_symlinks = false
-# Auto-refresh interval in seconds (0 to disable)
-auto_refresh = 0
-```
+confirm_overwrite = true       # warn when names already exist at the destination
+progress_stats_interval = 1s
 
-### Custom Key Bindings
-
-```ini
-[KeyBindings]
+[KeyBindings]                  # Textual key names, comma-separated alternatives
 quit = q
 switch_panel = tab
 swap_panels = ctrl+u
+rename = f2
+show_dir_size = f3
 copy = f5
 move = f6
 make_directory = f7
 delete = f8,delete
-navigate = enter
 select_remote = f10
-toggle_select = space,insert
 refresh_panel = ctrl+r
-show_dir_size = ctrl+i
+quick_search = slash
+parent_directory = backspace
+select_all = ctrl+a
+invert_selection = asterisk
+toggle_hidden = full_stop
 ```
 
-## Navigation & Key Bindings
+### rclone configuration
 
-### Navigation Features
+Remotes come from `rclone listremotes`, so rclone's own config lookup applies (including
+encrypted configs and `RCLONE_CONFIG_*` environment remotes). A `[local]` remote is **optional**:
+without one, local paths are passed to rclone directly. If you define one (e.g. with
+`links = true`), it is used.
 
-| Feature | Key/Action | Description |
-|---------|-----------|-------------|
-| **Cursor Movement** | Up/Down arrows | Move cursor one item at a time |
-| **Fast Scroll** | Left/Right arrows | Scroll 1/2 screen at a time |
-| **Open Directory** | Enter or Mouse click | Navigate into directories or open files |
-| **Parent Directory** | Enter on ".." | Go to parent directory (cursor positions on previous directory) |
-| **Panel Switch** | Tab | Switch focus between left and right panels |
-| **File Selection** | Space or Insert | Toggle selection with inverted colors, auto-advance cursor |
-| **Multi-Select** | Space/Insert (multiple) | Select multiple files before Copy/Move/Delete operations |
-| **Root Navigation** | Enter on "/" | Local filesystem can navigate from root to browse entire system |
-| **".." Entry** | Automatic | Always shown at top when not at root (hidden at "/" for local) |
+## Environment variables
 
-### Selection Visual Indicators
+- `RCLONE_CONFIG` – rclone configuration file
+- `RCLONE_PATH` – rclone executable (default: `rclone` from `PATH`)
+- `RCLONE_DEBUG=1` – enable the debug log
 
-| Item Type | Visual Style | Description |
-|-----------|-------------|-------------|
-| **Selected Directory** | Black text on blue background | Inverted colors for visibility |
-| **Selected File** | Black text on white background | Inverted colors for visibility |
-| **Filename Display** | Full filename visible | No marker characters that cut off filenames |
-| **Auto-Clear** | After copy/move | Selections automatically cleared after successful operations |
+## Development
 
-### File Size Display
-
-| Property | Value | Description |
-|----------|-------|-------------|
-| **Column Width** | 15 characters | Fixed width, right-aligned |
-| **Content Alignment** | Left-aligned | File sizes displayed left-aligned within column |
-| **Position** | Right edge of pane | Always visible and consistently positioned |
-| **Format** | Human-readable | B, KB, MB, GB, TB, PB |
-
-### Key Bindings
-
-#### Function Keys (Primary Operations)
-
-| Key | Operation | Description |
-|-----|-----------|-------------|
-| **F5** | Copy | Copy selected files to opposite panel (with progress bar) |
-| **F6** | Move | Move selected files to opposite panel (with progress bar) |
-| **F7** | Make Directory | Create new directory (cursor positions on created directory) |
-| **F8** | Delete | Delete selected files (with progress bar) |
-| **F10** | Select Remote | Show remote selection dialog (change current panel's remote) |
-| **ESC** | Cancel | Cancel ongoing operation |
-
-#### Navigation Keys
-
-| Key | Action | Description |
-|-----|--------|-------------|
-| **Up/Down** | Cursor movement | Move cursor one item |
-| **Left/Right** | Fast scroll | Scroll 1/2 screen at a time |
-| **Enter** | Navigate | Open directory or navigate to parent (..) |
-| **Tab** | Switch panel | Switch between left/right panels |
-| **Space/Insert** | Toggle selection | Toggle file selection with inverted colors |
-| **Mouse Click** | Navigate | Click on any row to navigate (same as Enter) |
-
-#### Panel Operations
-
-| Key | Operation | Description |
-|-----|-----------|-------------|
-| **Ctrl+U** | Swap Panels | Exchange left and right panel contents |
-| **Ctrl+R** | Refresh Panel | Refresh current panel listing |
-| **Ctrl+I** | Directory Size | Show size information for selected directory |
-
-#### Application Control
-
-| Key | Action | Description |
-|-----|--------|-------------|
-| **Q** | Quit | Exit application |
-
-> **Note:** All key bindings are customizable in the `[KeyBindings]` section of `rclone-commander.ini`
-
-## Rclone Configuration
-
-The application reads from your rclone configuration file. By default, it looks for:
-- `~/.config/rclone/rclone.conf`
-
-You can override this with the `RCLONE_CONFIG` environment variable.
-
-### Example rclone.conf:
-
-```ini
-[myremote]
-type = sftp
-host = example.com
-user = username
-port = 22
-
-[backblaze]
-type = b2
-account = your_account_id
-key = your_application_key
-
-#local is necessary if you want to browse your local dirs
-[local]
-type = local
-
+```bash
+make dev
+make test         # pytest; the UI tests drive the app against real rclone in temp dirs
 ```
-
-## Multi-Select Operations
-
-1. Navigate to a file/directory
-2. Press **Space** or **Insert** to select (inverted colors appear)
-   - **Directories**: Black text on blue background
-   - **Files**: Black text on white background
-3. Navigate to more items and select them (cursor auto-advances)
-4. Press **F5** (copy), **F6** (move), or **F8** (delete)
-5. All selected items will be processed with real-time progress
-
-If no items are selected, operations work on the currently highlighted item.
-
-## Remote Selection
-
-Press **F10** to open the remote selection dialog:
-- Shows all available remotes from your rclone.conf
-- Includes "local" for browsing local filesystem
-- Centered modal dialog
-- Navigate with arrow keys, press Enter to select
-- Press Esc or Q to cancel
-
-## Local Filesystem
-
-The "local" remote uses rclone's `local` backend for unified operation handling. This provides:
-- Consistent behavior across local and remote operations
-- Same progress tracking for all transfers
-- Unified path handling and error reporting
-- Full filesystem access - can navigate from root (/) to browse entire system
-- Configurable starting directory (home, root, or custom path)
-
-Configure in `~/.config/rclone/rclone.conf`:
-```ini
-[local]
-type = local
-```
-
-By default, the local remote starts at your home directory. To start at the filesystem root (/) or a custom directory, set `local_default_path` in `config/rclone-commander.ini`.
-
-## Environment Variables
-
-- `RCLONE_CONFIG` - Path to rclone configuration file
-- `RCLONE_PATH` - Path to rclone executable (default: `rclone`)
 
 ## License
 
-This project is licensed under the GNU General Public License v3.0 - see the [LICENSE](LICENSE) file for details.
+GNU General Public License v3.0 – see [LICENSE](LICENSE).
 
 ## Changelog
+
+### Version 0.2.0
+- Listings, deletes, mkdir, rename and size calculations run in the background; the UI never freezes on slow remotes
+- Selected files are transferred in a single rclone run (`--files-from-raw`), so parallel transfers apply across a selection
+- Progress comes from rclone's JSON stats on stderr instead of tailing log files; fixes a possible hang when rclone wrote a lot of output
+- Errors are shown (previously all status messages were silently dropped; failed listings looked like empty directories)
+- Fix crashes/garbled display for file names containing `[` (Rich markup)
+- Fix selection highlighting at the local filesystem root `/`
+- Fix quick search closing after the first character; it now follows as you type
+- Fix moved directories leaving an empty directory tree behind on cross-remote moves
+- `F3` for directory size (`Ctrl+I` is indistinguishable from Tab in terminals; old configs are migrated)
+- New: rename (F2), Backspace for parent, select all / invert, hidden-file toggle, panel footers with counts and selection size, destination and overwrite warning in confirmations, transfer summary, partial-file cleanup with a single listing
+- Quitting during an operation asks first and stops rclone
+- User config is layered on top of the bundled defaults instead of replacing them; rclone.conf is no longer parsed or rewritten by the app
+- Logs and temporary files go to `~/.cache/rclone-commander/`, not the current directory
+- Command-line remotes (`rclone-commander left right`), `--debug`, `--version`
+- Requires Python 3.9+
 
 ### Version 0.1.3 (2025-11-24)
 - Rename app_config.ini to rclone-commander.ini
@@ -270,31 +190,12 @@ This project is licensed under the GNU General Public License v3.0 - see the [LI
 
 ### Version 0.1.2
 - Add Makefile for build automation with venv support
-- Enhance .gitignore with comprehensive build artifact coverage
-- All build commands use isolated virtual environment
 
 ### Version 0.1.1
-- Restructure config to be bundled with package
-- Config search priority: user config → package config → legacy
-- Change license from MIT to GPLv3
-- Add GPLv3 headers to all source files
-- Add configurable `local_default_path` option
-- Clear selections after successful copy/move operations
-- Improve file size column (15-char width, left-aligned)
-- Enable full filesystem browsing from root (/) for local remote
-- Proper root directory handling (hide ".." at "/")
-- Update all offset calculations for root navigation
-- Config ships with pip install (no manual setup needed)
+- Config bundled with the package, GPLv3 license, `local_default_path`, root browsing
 
 ### Version 0.1.0
 - Initial release
-- Dual-pane file browser with rclone integration
-- Local and remote filesystem support
-- Multi-file selection with visual feedback
-- Copy/Move/Delete with real-time progress tracking
-- Parallel file transfers (up to 6 files simultaneously)
-- Mouse support for navigation
-- Configuration file support
 
 ## Credits
 

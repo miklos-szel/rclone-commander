@@ -21,15 +21,6 @@ VENV_PIP="$VENV_DIR/bin/pip3"
 echo "Installing requirements..."
 "$VENV_PIP" install -q -r requirements.txt
 
-# If a remote argument is provided, update the config
-if [ -n "$1" ]; then
-    echo "Setting default remote to: $1"
-    if [ -f "config/rclone-commander.ini" ]; then
-        # Update the config file with the specified remote
-        sed -i.bak "s/^default_left_remote = .*/default_left_remote = $1/" config/rclone-commander.ini
-    fi
-fi
-
-# Run the application
+# Run the application; optional arguments are the left and right remotes
 echo "Starting Rclone Commander..."
-"$VENV_PYTHON" -m src.rclone_commander.main
+"$VENV_PYTHON" -m src.rclone_commander.main "$@"

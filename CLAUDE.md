@@ -2,19 +2,15 @@
 
 A dual-pane TUI file manager for rclone.
 
-**Version:** 0.1.3
+**Version:** 0.2.0
 **License:** GPLv3
 **Copyright:** (C) 2025 Miklos Mukka Szel <contact@miklos-szel.com>
 
 ## Requirements and features
 
 - Support reading from rclone.conf (option to choose default remote)
-- **Local filesystem access via rclone**: Add `[local]` remote to rclone.conf
-  ```ini
-  [local]
-  type = local
-  ```
-- Copy, move, delete, make directory with function key commands (F5/F6/F7/F8)
+- **Local filesystem access via rclone**: a `[local]` remote in rclone.conf is optional; without one, plain local paths are passed to rclone (`Rclone.spec()`)
+- Copy, move, delete, make directory, rename with function key commands (F5/F6/F7/F8/F2)
 - Directory navigation with arrows and Enter key
 - Configurable rclone location
 - For testing: `export RCLONE_CONFIG=/home/test/rclone.conf`
@@ -31,6 +27,8 @@ A dual-pane TUI file manager for rclone.
   - When exiting a directory, cursor automatically positions on that directory
 - **Mouse clicks**: Click on any row to navigate (same as Enter)
 - **Space/Insert**: Toggle selection with inverted colors, auto-advance cursor
+- **Backspace**: Parent directory
+- **/**: Type-ahead search (cursor follows while typing; Enter keeps, Esc restores)
 - **Tab**: Switch between left and right panels
 - **".." entry**: Always shown at top when not at root directory (for local: when not at "/")
 - **Multi-select**: Select multiple files before Copy/Move/Delete operations
@@ -55,6 +53,8 @@ Selected files and directories are shown with **inverted colors**:
 ## Key Bindings
 
 ### Function Keys (Primary)
+- **F2**: Rename (rclone moveto)
+- **F3**: Directory size (shown in the size column)
 - **F5**: Copy selected files to opposite panel (with progress bar)
 - **F6**: Move selected files to opposite panel (with progress bar)
 - **F7**: Make new directory (cursor positions on created directory)
@@ -67,17 +67,20 @@ Selected files and directories are shown with **inverted colors**:
 - **Enter**: Open directory or navigate to parent (..)
 - **Tab**: Switch between left/right panels
 - **Space/Insert**: Toggle file selection
-- **Q**: Quit application
+- **Ctrl+A**: Select all; **\***: Invert selection; **.**: Toggle hidden files
+- **Q**: Quit application (asks first while an operation runs)
 
 ### Panel Operations
 - **Ctrl+U**: Swap panels (exchange left and right panel contents)
+- **Ctrl+R**: Refresh panel
 
 ## File Operations
 
 ### Parallel Transfer Support
-- Supports multiple files being transferred simultaneously (configurable with `--transfers` flag)
-- Progress updates in real-time from rclone's stats output
-- Compact display optimized for 6 parallel transfers
+- All selected files go to one rclone run (`--files-from-raw`), so `--transfers` applies across a selection; each selected directory is one extra run
+- Progress comes from `--use-json-log --stats` JSON on rclone's stderr (`progress_parser.parse_log_line`)
+- Cancel sends SIGINT (rclone removes partials itself), SIGKILL after 3 s; leftover `*.partial` files are offered for deletion
+- All rclone calls are async (`asyncio.create_subprocess_exec`) and run in Textual workers; the UI never blocks
 
 
 ## Configuration
@@ -86,16 +89,13 @@ Selected files and directories are shown with **inverted colors**:
 **Bundled Location:** `src/rclone_commander/config/rclone-commander.ini` (ships with package)
 **User Override:** `~/.config/rclone-commander/rclone-commander.ini` (highest priority)
 
-**Config Search Priority:**
-1. User config: `~/.config/rclone-commander/rclone-commander.ini` (recommended for customization)
-2. Package config: `<package>/config/rclone-commander.ini` (bundled default)
+**Config layering:** built-in defaults (`config.DEFAULTS`) → package ini → user ini. The user file only needs the keys it changes.
+Logs and temp files: `~/.cache/rclone-commander/` (debug log via `--debug`, `debug = true` or `RCLONE_DEBUG=1`).
 
+## Development
 
-Required for local filesystem access:
-```ini
-[local]
-type = local
-```
+- `make dev` then `make test` (pytest; `tests/test_app.py` drives the TUI with Textual's pilot against real rclone in temp dirs)
+- Entry point: `rclone-commander [left_remote] [right_remote] [--debug] [--version]`
 
 
 ## Features Implemented
@@ -128,7 +128,13 @@ type = local
 ✅ **GPLv3 licensed** with proper headers in all source files
 ✅ **Build automation** with Makefile and venv support
 
-## Recent Changes (v0.1.3)
+## Recent Changes (v0.2.0)
+
+### Version 0.2.0
+- Async rclone I/O, batched parallel transfers, JSON progress parsing (no log-file tailing, no pipe deadlock)
+- Fixes: Rich markup in file names, selection rows at `/`, silent errors, one-keystroke search, Ctrl+I/Tab clash (now F3), empty dir trees after cross-remote moves, config layering, files written to CWD
+- New: rename, Backspace, select all/invert, hidden toggle, panel footers, richer confirmations, transfer summaries, CLI remotes
+- Python 3.9+, Textual 1.0+
 
 ### Version 0.1.3
 - Version bump to 0.1.3
