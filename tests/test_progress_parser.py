@@ -41,3 +41,57 @@ def test_format_duration():
     assert pp.format_duration(5) == "5s"
     assert pp.format_duration(273) == "4m33s"
     assert pp.format_duration(3720) == "1h02m"
+
+
+def test_aggregate_progress_uses_known_dir_size_before_discovery_finishes():
+    # rclone has only discovered 200 B so far, but rclone size reported 1000 B (5 files)
+    step = pp.ProgressData(bytes=100, total_bytes=200, speed=100.0, eta=1.0, transfers=1, total_transfers=2)
+    agg = pp.aggregate_progress(
+        step,
+        step_known_bytes=1000,
+        step_known_files=5,
+    )
+    assert agg.bytes == 100
+    assert agg.total_bytes == 1000
+    assert agg.percentage == 10
+    assert agg.transfers == 1
+    assert agg.total_transfers == 5
+    assert agg.eta == 9.0
+
+
+def test_aggregate_progress_across_multiple_steps():
+    # Step 1 completed 400 B (2 files); step 2 has 300 B known (3 files); step 3 has 300 B remaining (2 files)
+    step = pp.ProgressData(bytes=150, total_bytes=300, speed=50.0, eta=3.0, transfers=1, total_transfers=3)
+    agg = pp.aggregate_progress(
+        step,
+        completed_bytes=400,
+        completed_files=2,
+        completed_errors=1,
+        step_known_bytes=300,
+        step_known_files=3,
+        remaining_bytes=300,
+        remaining_files=2,
+    )
+    assert agg.bytes == 550
+    assert agg.total_bytes == 1000
+    assert agg.percentage == 55
+    assert agg.transfers == 3
+    assert agg.total_transfers == 7
+    assert agg.errors == 1
+    assert agg.eta == 9.0
+
+
+def test_aggregate_progress_grows_if_rclone_reports_more_than_known():
+    step = pp.ProgressData(bytes=600, total_bytes=1200, speed=200.0, eta=3.0, transfers=3, total_transfers=6)
+    agg = pp.aggregate_progress(step, step_known_bytes=1000, step_known_files=4)
+    assert agg.total_bytes == 1200
+    assert agg.total_transfers == 6
+    assert agg.percentage == 50
+
+
+def test_parse_stats_ignores_booleans():
+    s = pp.parse_stats({"bytes": True, "totalBytes": False, "eta": True, "speed": False})
+    assert s.bytes == 0
+    assert s.total_bytes == 0
+    assert s.eta is None
+    assert s.speed == 0.0

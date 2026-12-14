@@ -16,10 +16,13 @@ You should have received a copy of the GNU General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """
 import configparser
+import logging
 import os
 import re
 from dataclasses import dataclass
 from typing import Dict, List, Optional
+
+logger = logging.getLogger(__name__)
 
 PACKAGE_CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config", "rclone-commander.ini")
 
@@ -141,7 +144,12 @@ def load_app_config(paths: Optional[List[str]] = None) -> AppConfig:
     """Load defaults, then the bundled ini, then the user's ini on top."""
     parser = configparser.ConfigParser(interpolation=None)
     parser.read_dict(DEFAULTS)
-    parser.read(get_app_config_paths() if paths is None else paths, encoding="utf-8")
+    for path in (get_app_config_paths() if paths is None else paths):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                parser.read_file(fh, source=path)
+        except (configparser.Error, OSError, UnicodeDecodeError) as exc:
+            logger.warning("Ignoring unreadable/invalid config file %s: %s", path, exc)
 
     def get(section: str, key: str) -> str:
         return parser.get(section, key).strip()
@@ -160,10 +168,13 @@ def load_app_config(paths: Optional[List[str]] = None) -> AppConfig:
             keys = [k for k in keys if k != "ctrl+i"]
         return ",".join(keys) or DEFAULTS["KeyBindings"][name]
 
+    raw_local_path = get("General", "local_default_path")
+    local_default_path = os.path.abspath(os.path.expanduser(raw_local_path)) if raw_local_path else ""
+
     return AppConfig(
         default_left_remote=get("General", "default_left_remote"),
         default_right_remote=get("General", "default_right_remote"),
-        local_default_path=os.path.expanduser(get("General", "local_default_path")),
+        local_default_path=local_default_path,
         app_title=get("General", "app_title"),
         debug=flag("General", "debug"),
         extra_rclone_flags=get("General", "extra_rclone_flags"),
@@ -202,7 +213,9 @@ def set_user_option(section: str, key: str, value: str, path: Optional[str] = No
     """Set one option in the user's ini, keeping the rest of the file (and its comments) intact."""
     path = path or get_user_app_config_path()
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         text = ""
         if os.path.exists(path):
             with open(path, encoding="utf-8") as fh:
@@ -210,7 +223,7 @@ def set_user_option(section: str, key: str, value: str, path: Optional[str] = No
         lines = text.splitlines()
 
         header = re.compile(r"^\s*\[(.+?)\]\s*$")
-        option = re.compile(rf"^\s*{re.escape(key)}\s*[=:]")
+        option = re.compile(rf"^\s*{re.escape(key)}\s*[=:]", re.IGNORECASE)
         in_section = False
         section_end = None
         found = False

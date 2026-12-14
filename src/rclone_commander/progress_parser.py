@@ -61,7 +61,11 @@ class LogLine:
 
 
 def _num(value: Any, default: float = 0) -> float:
-    return value if isinstance(value, (int, float)) else default
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else default
+
+
+def _opt_num(value: Any) -> Optional[float]:
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
 def parse_stats(stats: Dict[str, Any]) -> ProgressData:
@@ -74,7 +78,7 @@ def parse_stats(stats: Dict[str, Any]) -> ProgressData:
             bytes=int(_num(item.get("bytes"))),
             size=int(_num(item.get("size"))),
             speed=float(_num(item.get("speed"))),
-            eta=item.get("eta") if isinstance(item.get("eta"), (int, float)) else None,
+            eta=_opt_num(item.get("eta")),
         ))
 
     speed = float(_num(stats.get("speed")))
@@ -82,12 +86,11 @@ def parse_stats(stats: Dict[str, Any]) -> ProgressData:
         # rclone reports 0 overall speed for the first few ticks; use the sum of the files.
         speed = sum(f.speed for f in transferring)
 
-    eta = stats.get("eta")
     return ProgressData(
         bytes=int(_num(stats.get("bytes"))),
         total_bytes=int(_num(stats.get("totalBytes"))),
         speed=speed,
-        eta=eta if isinstance(eta, (int, float)) else None,
+        eta=_opt_num(stats.get("eta")),
         transfers=int(_num(stats.get("transfers"))),
         total_transfers=int(_num(stats.get("totalTransfers"))),
         deletes=int(_num(stats.get("deletes"))),
@@ -128,3 +131,43 @@ def format_duration(seconds: Optional[float]) -> str:
     if minutes:
         return f"{minutes}m{secs:02d}s"
     return f"{secs}s"
+
+
+def aggregate_progress(
+    data: ProgressData,
+    completed_bytes: int = 0,
+    completed_files: int = 0,
+    completed_errors: int = 0,
+    step_known_bytes: int = 0,
+    step_known_files: int = 0,
+    remaining_bytes: int = 0,
+    remaining_files: int = 0,
+) -> ProgressData:
+    """Combine a single step's rclone stats with pre-calculated sizes across all steps."""
+    shown_bytes = completed_bytes + data.bytes
+    step_total_bytes = max(step_known_bytes, data.total_bytes)
+    shown_total_bytes = completed_bytes + step_total_bytes + remaining_bytes
+
+    shown_transfers = completed_files + data.transfers
+    step_total_files = max(step_known_files, data.total_transfers)
+    shown_total_files = completed_files + step_total_files + remaining_files
+
+    eta = data.eta
+    if shown_total_bytes > shown_bytes and data.speed > 0:
+        if completed_bytes > 0 or remaining_bytes > 0 or step_total_bytes > data.total_bytes:
+            eta = (shown_total_bytes - shown_bytes) / data.speed
+    elif shown_bytes >= shown_total_bytes and shown_total_bytes > 0:
+        eta = None
+
+    return ProgressData(
+        bytes=shown_bytes,
+        total_bytes=shown_total_bytes,
+        speed=data.speed,
+        eta=eta,
+        transfers=shown_transfers,
+        total_transfers=shown_total_files,
+        deletes=data.deletes,
+        errors=completed_errors + data.errors,
+        elapsed=data.elapsed,
+        transferring=data.transferring,
+    )

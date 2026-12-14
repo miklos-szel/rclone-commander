@@ -153,12 +153,23 @@ class Transfer:
         self.process: Optional[asyncio.subprocess.Process] = None
         self.cancelled = False
 
+    def cleanup(self) -> None:
+        """Remove any temporary files associated with this transfer."""
+        while self._cleanup:
+            path = self._cleanup.pop()
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
     async def run(self, on_progress: Optional[Callable[[progress_parser.ProgressData], None]] = None) -> TransferResult:
         logger.debug("transfer: %s", shlex.join(self.cmd))
         last_stats: Optional[progress_parser.ProgressData] = None
         last_error = ""
         tail: List[str] = []
         try:
+            if self.cancelled:
+                return TransferResult(0, True)
             self.process = await asyncio.create_subprocess_exec(
                 *self.cmd,
                 stdin=asyncio.subprocess.DEVNULL,
@@ -167,9 +178,16 @@ class Transfer:
                 limit=_STREAM_LIMIT,
                 start_new_session=True,  # Ctrl+C in the TUI must not reach rclone directly
             )
+            if self.cancelled:
+                self.cancel()
             assert self.process.stderr is not None
             while True:
-                raw = await self.process.stderr.readline()
+                try:
+                    raw = await self.process.stderr.readline()
+                except ValueError:
+                    # Single stderr line exceeded _STREAM_LIMIT; skip oversized chunk.
+                    logger.warning("Skipping oversized stderr line from rclone transfer")
+                    continue
                 if not raw:
                     break
                 line = raw.decode(errors="replace")
@@ -193,13 +211,13 @@ class Transfer:
                     self.process.kill()
                 except ProcessLookupError:
                     pass
+                try:
+                    await asyncio.wait_for(self.process.wait(), timeout=1.0)
+                except (asyncio.TimeoutError, OSError):
+                    pass
             raise
         finally:
-            for path in self._cleanup:
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
+            self.cleanup()
 
         error = ""
         if returncode != 0 and not self.cancelled:
@@ -253,7 +271,8 @@ class Rclone:
 
     # -- helpers ------------------------------------------------------------
     def is_available(self) -> bool:
-        return shutil.which(self.rclone_path) is not None or os.path.isfile(self.rclone_path)
+        return (shutil.which(self.rclone_path) is not None
+                or (os.path.isfile(self.rclone_path) and os.access(self.rclone_path, os.X_OK)))
 
     def spec(self, remote: str, path: str = "") -> str:
         """The rclone argument for ``path`` on ``remote``."""
@@ -292,6 +311,10 @@ class Rclone:
                     proc.kill()
                 except ProcessLookupError:
                     pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+                except (asyncio.TimeoutError, OSError):
+                    pass
             raise
         err_text = stderr.decode(errors="replace")
         if proc.returncode != 0:
@@ -300,10 +323,11 @@ class Rclone:
             raise RcloneError(message, proc.returncode or 1, err_text)
         return stdout.decode(errors="replace")
 
-    def run_sync(self, args: Sequence[str], extra: bool = False) -> subprocess.CompletedProcess:
+    def run_sync(self, args: Sequence[str], extra: bool = False,
+                 timeout: Optional[float] = 15.0) -> subprocess.CompletedProcess:
         cmd = self._base(extra) + list(args)
         logger.debug("rclone (sync): %s", shlex.join(cmd))
-        return subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        return subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout)
 
     # -- operations ---------------------------------------------------------
     async def list_directory(self, remote: str, path: str) -> List[FileEntry]:
@@ -377,19 +401,32 @@ class Rclone:
         return Transfer(cmd, cleanup)
 
     # -- config -------------------------------------------------------------
-    def listremotes(self) -> List[Tuple[str, str]]:
-        """Configured remotes as (name, type), via ``rclone listremotes --long``."""
-        try:
-            result = self.run_sync(["listremotes", "--long"])
-        except FileNotFoundError:
-            return []
-        if result.returncode != 0:
-            logger.debug("listremotes failed: %s", result.stderr)
-            return []
+    @staticmethod
+    def _parse_listremotes(stdout: str) -> List[Tuple[str, str]]:
         remotes = []
-        for line in result.stdout.splitlines():
+        for line in stdout.splitlines():
             if ":" not in line:
                 continue
             name, _, rtype = line.partition(":")
             remotes.append((name.strip(), rtype.strip()))
         return remotes
+
+    def listremotes(self) -> List[Tuple[str, str]]:
+        """Configured remotes as (name, type), via ``rclone listremotes --long``."""
+        try:
+            result = self.run_sync(["listremotes", "--long"])
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            return []
+        if result.returncode != 0:
+            logger.debug("listremotes failed: %s", result.stderr)
+            return []
+        return self._parse_listremotes(result.stdout)
+
+    async def listremotes_async(self) -> List[Tuple[str, str]]:
+        """Async version of ``listremotes`` so UI interactions never block."""
+        try:
+            stdout = await self.run(["listremotes", "--long"], extra=False)
+        except RcloneError as exc:
+            logger.debug("listremotes failed: %s", exc)
+            return []
+        return self._parse_listremotes(stdout)

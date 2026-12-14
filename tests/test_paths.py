@@ -81,3 +81,24 @@ async def test_transfer_cancelled_error_kills_process(tmp_path):
     assert not marker.exists()
     await asyncio.wait_for(t.process.wait(), timeout=2.0)
     assert t.process.returncode is not None
+
+
+@pytest.mark.asyncio
+async def test_transfer_cancel_before_run_skips_spawn_and_cleans_up(tmp_path):
+    marker = tmp_path / "files.txt"
+    marker.write_text("a.txt\n")
+    t = Transfer([sys.executable, "-c", "raise SystemExit(1)"], cleanup=[str(marker)])
+    t.cancel()
+    result = await t.run()
+    assert result.cancelled is True
+    assert t.process is None
+    assert not marker.exists()
+
+
+def test_is_available_requires_executable(tmp_path):
+    non_exec = tmp_path / "fake-rclone"
+    non_exec.write_text("#!/bin/sh\n")
+    non_exec.chmod(0o644)
+    assert not Rclone(str(non_exec)).is_available()
+    non_exec.chmod(0o755)
+    assert Rclone(str(non_exec)).is_available()

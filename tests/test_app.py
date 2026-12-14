@@ -300,3 +300,159 @@ async def test_swap_panels_and_dir_size(tree):
         assert app.left_panel.path == str(right)
         assert app.right_panel.path == str(left)
         assert app.active_panel is app.right_panel
+
+
+async def test_copy_dirs_measures_actual_size_for_progress(tree, monkeypatch):
+    left, right = tree
+    (left / "dir2").mkdir()
+    (left / "dir2" / "d.bin").write_bytes(b"z" * 2048)
+
+    app = make_app(left, confirm_copy=False)
+    size_calls = []
+    orig_size = app.rclone.size
+
+    async def tracked_size(remote, path):
+        res = await orig_size(remote, path)
+        size_calls.append((path, res))
+        return res
+
+    monkeypatch.setattr(app.rclone, "size", tracked_size)
+
+    overall_updates = []
+    from rclone_commander.main import ProgressModal
+    orig_set_overall = ProgressModal.set_overall
+
+    def tracked_set_overall(self, percentage, stats):
+        overall_updates.append((percentage, stats))
+        return orig_set_overall(self, percentage, stats)
+
+    monkeypatch.setattr(ProgressModal, "set_overall", tracked_set_overall)
+
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(pilot, app)
+        await open_right(pilot, app, right)
+        await select(pilot, app.left_panel, "dir1", "dir2", "b.txt")
+        await pilot.press("f5")
+        await settle(pilot, app)
+
+        assert (right / "dir1" / "sub" / "c.txt").read_text() == "c"
+        assert (right / "dir2" / "d.bin").read_bytes() == b"z" * 2048
+        assert (right / "b.txt").read_text() == "bb"
+        # Both directories were measured via rclone.size before/for progress
+        assert len(size_calls) == 2
+        measured_bytes = {res[1] for _, res in size_calls}
+        assert measured_bytes == {1, 2048}
+        # Total size across b.txt (2 B) + dir1 (1 B) + dir2 (2048 B) = 2051 B -> 2.0 KB
+        assert any("2.0 KB" in stats for _, stats in overall_updates)
+
+
+async def test_move_and_copy_empty_directory_preserves_it(tree):
+    left, right = tree
+    (left / "empty_copy").mkdir()
+    (left / "empty_move").mkdir()
+    app = make_app(left, confirm_copy=False, confirm_move=False)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(pilot, app)
+        await open_right(pilot, app, right)
+
+        await select(pilot, app.left_panel, "empty_copy")
+        await pilot.press("f5")
+        await settle(pilot, app)
+        assert (left / "empty_copy").is_dir()
+        assert (right / "empty_copy").is_dir()
+
+        await select(pilot, app.left_panel, "empty_move")
+        await pilot.press("f6")
+        await settle(pilot, app)
+        assert not (left / "empty_move").exists()
+        assert (right / "empty_move").is_dir()
+
+
+async def test_copy_directory_into_itself_is_refused(tree):
+    left, _ = tree
+    app = make_app(left, confirm_copy=False)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(pilot, app)
+        await open_right(pilot, app, left / "dir1" / "sub")
+        await select(pilot, app.left_panel, "dir1")
+        await pilot.press("f5")
+        await settle(pilot, app)
+        assert not app._busy
+        assert not (left / "dir1" / "sub" / "dir1").exists()
+
+
+async def test_rename_rejects_dot_and_dotdot(tree):
+    left, _ = tree
+    app = make_app(left)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(pilot, app)
+        panel = app.left_panel
+        panel.move_cursor(row=panel.row_of("b.txt"))
+        await pilot.press("f2")
+        await pilot.pause()
+        await pilot.press(".", ".", "enter")
+        await settle(pilot, app)
+        assert (left / "b.txt").exists()
+
+
+async def test_q_in_confirm_modal_cancels_without_quitting(tree):
+    left, _ = tree
+    app = make_app(left)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(pilot, app)
+        panel = app.left_panel
+        panel.move_cursor(row=panel.row_of("b.txt"))
+        await pilot.press("f8")
+        await pilot.pause()
+        assert isinstance(app.screen, ConfirmModal)
+        await pilot.press("q")
+        await pilot.pause()
+        assert app.is_running
+        assert not isinstance(app.screen, ConfirmModal)
+        assert (left / "b.txt").exists()
+
+
+async def test_duplicate_filenames_do_not_crash_listing(tree, monkeypatch):
+    left, _ = tree
+    from rclone_commander.rclone_wrapper import FileEntry
+    app = make_app(left)
+
+    async def dup_list(remote, path):
+        return [FileEntry("dup.txt", 10, False), FileEntry("dup.txt", 20, False)]
+
+    monkeypatch.setattr(app.rclone, "list_directory", dup_list)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(pilot, app)
+        assert len(app.left_panel.entries) == 2
+        app.left_panel.move_cursor(row=app.left_panel.offset)
+        await pilot.press("space")
+        assert app.left_panel.selected == {"dup.txt"}
+
+
+async def test_cancel_delete_cancels_active_delete_task(tree, monkeypatch):
+    import asyncio
+    left, _ = tree
+    app = make_app(left, confirm_delete=False)
+    started = asyncio.Event()
+    was_cancelled = False
+
+    async def slow_delete(remote, path, is_dir):
+        nonlocal was_cancelled
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            was_cancelled = True
+            raise
+
+    monkeypatch.setattr(app.rclone, "delete", slow_delete)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(pilot, app)
+        panel = app.left_panel
+        panel.move_cursor(row=panel.row_of("b.txt"))
+        await pilot.press("f8")
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        await pilot.press("escape")
+        await settle(pilot, app)
+        assert was_cancelled
+        assert not app._busy

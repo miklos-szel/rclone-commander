@@ -22,7 +22,7 @@ import logging
 import os
 import sys
 import time
-from typing import Callable, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from rich.markup import escape
 from rich.text import Text
@@ -106,12 +106,14 @@ class FileListView(DataTable):
         self.show_hidden = show_hidden
         self.all_entries: List[FileEntry] = []
         self.entries: List[FileEntry] = []   # visible entries, in display order
+        self._row_keys: List[str] = []
         self.selected: Set[str] = set()
         self.error = ""
         self.loaded = False
         self._name_col = self.add_column("Name", key="name")
         self._size_col = self.add_column("Size", width=SIZE_COLUMN_WIDTH, key="size")
         self._loading_timer = None
+        self._load_gen = 0
         self._update_title()
 
     # -- geometry -----------------------------------------------------------
@@ -183,11 +185,12 @@ class FileListView(DataTable):
                         exit_on_error=False)
 
     async def _load(self, path: str, focus: Optional[str], keep_state: bool) -> None:
+        self._load_gen += 1
+        gen = self._load_gen
         self._show_loading_soon()
         try:
             entries = await self.rclone.list_directory(self.remote, path)
         except RcloneError as err:
-            self._hide_loading()
             self.app.notify(f"{self.remote}:{path or '/'}\n{err}", title="Cannot open", severity="error")
             if path == self.path or not self.loaded:
                 # Refresh of the current dir failed (or first load): show the error in place.
@@ -195,7 +198,9 @@ class FileListView(DataTable):
                 self.error = str(err)
                 self._populate([], None, keep_state=False)
             return
-        self._hide_loading()
+        finally:
+            if self._load_gen == gen:
+                self._hide_loading()
         navigated = path != self.path
         self.path = path
         self.error = ""
@@ -232,12 +237,18 @@ class FileListView(DataTable):
         self.clear()
         rows = []
         keys = []
+        self._row_keys = []
+        used_keys: Set[str] = set()
         if self.has_parent:
             rows.append((Text("..", style="bold cyan"), Text("")))
             keys.append("\x00parent")
-        for entry in self.entries:
+            used_keys.add("\x00parent")
+        for idx, entry in enumerate(self.entries):
+            key = entry.name if entry.name not in used_keys else f"{entry.name}\x00{idx}"
+            used_keys.add(key)
             rows.append(self._cells(entry))
-            keys.append(entry.name)
+            keys.append(key)
+            self._row_keys.append(key)
         for cells, key in zip(rows, keys):
             self.add_row(*cells, key=key)
 
@@ -268,9 +279,11 @@ class FileListView(DataTable):
 
     def _refresh_row(self, entry: FileEntry, size_override: Optional[str] = None) -> None:
         name, size = self._cells(entry, size_override)
-        self.update_cell(entry.name, self._name_col, name)
-        if size_override is not None or not entry.is_dir:
-            self.update_cell(entry.name, self._size_col, size)
+        for e, key in zip(self.entries, self._row_keys):
+            if e.name == entry.name:
+                self.update_cell(key, self._name_col, name)
+                if size_override is not None or not entry.is_dir:
+                    self.update_cell(key, self._size_col, size)
 
     def show_dir_size(self, entry: FileEntry, text: str) -> None:
         if self.row_of(entry.name) is not None:
@@ -353,6 +366,8 @@ class FileListView(DataTable):
         self.move_cursor(row=max(0, self.cursor_row - step))
 
     def action_half_page_down(self) -> None:
+        if not self.row_count:
+            return
         step = max(1, self.scrollable_content_region.height // 2)
         self.move_cursor(row=min(self.row_count - 1, self.cursor_row + step))
 
@@ -436,7 +451,7 @@ class ConfirmModal(ModalScreen[bool]):
     """
 
     BINDINGS = [
-        Binding("escape,n", "answer(False)", "No", show=False),
+        Binding("escape,n,q", "answer(False)", "No", show=False),
         Binding("y", "answer(True)", "Yes", show=False),
     ]
 
@@ -626,13 +641,19 @@ class ProgressModal(ModalScreen[None]):
             self.query_one(f"#file-row-{i}").display = False
 
     def set_step(self, text: str) -> None:
+        if not self.is_mounted:
+            return
         self.query_one("#progress-step", Static).update(text)
 
     def set_overall(self, percentage: float, stats: str) -> None:
+        if not self.is_mounted:
+            return
         self.query_one("#progress-overall", ProgressBar).update(progress=percentage)
         self.query_one("#progress-stats", Static).update(stats)
 
     def update_transfer(self, data: progress_parser.ProgressData) -> None:
+        if not self.is_mounted:
+            return
         parts = [f"{format_size(data.bytes)} / {format_size(data.total_bytes)}"]
         if data.speed:
             parts.append(format_speed(data.speed))
@@ -664,6 +685,8 @@ class ProgressModal(ModalScreen[None]):
         self.query_one("#progress-more", Static).update(f"…and {extra} more" if extra > 0 else "")
 
     def clear_files(self) -> None:
+        if not self.is_mounted:
+            return
         for i in range(MAX_FILE_ROWS):
             self.query_one(f"#file-row-{i}").display = False
         self.query_one("#progress-more", Static).update("")
@@ -722,6 +745,7 @@ class RcloneCommander(App):
         self.active_panel: Optional[FileListView] = None
         self._busy = False
         self._transfer: Optional[Transfer] = None
+        self._active_task: Optional[asyncio.Task] = None
         self._cancel_requested = False
 
     # -- layout -------------------------------------------------------------
@@ -826,11 +850,11 @@ class RcloneCommander(App):
         if self.active_panel:
             self.active_panel.load(keep_state=True)
 
-    def action_select_remote(self) -> None:
+    async def action_select_remote(self) -> None:
         panel = self.active_panel
         if not panel:
             return
-        self.remotes = self.rclone.listremotes() or self.remotes
+        self.remotes = await self.rclone.listremotes_async() or self.remotes
         self.rclone.local_configured = any(name == "local" for name, _ in self.remotes)
         choices = [("local", "local filesystem")] + [(n, t) for n, t in self.remotes if n != "local"]
 
@@ -859,15 +883,19 @@ class RcloneCommander(App):
 
         async def answer(yes: Optional[bool]) -> None:
             if yes:
-                self._cancel_requested = True
+                self._request_cancel()
                 if self._transfer:
-                    self._transfer.cancel()
                     proc = self._transfer.process
                     if proc is not None and proc.returncode is None:
                         try:
                             await asyncio.wait_for(proc.wait(), timeout=3.5)
                         except asyncio.TimeoutError:
                             pass
+                if self._active_task and not self._active_task.done():
+                    try:
+                        await asyncio.wait_for(asyncio.shield(self._active_task), timeout=1.5)
+                    except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                        pass
                 self.exit()
 
         self.push_screen(ConfirmModal("Quit", Text("An operation is still running. Cancel it and quit?"),
@@ -886,13 +914,16 @@ class RcloneCommander(App):
         self.run_worker(self._dir_size(panel, entry), group="dirsize", exit_on_error=False)
 
     async def _dir_size(self, panel: FileListView, entry: FileEntry) -> None:
+        orig_remote, orig_path = panel.remote, panel.path
         try:
-            count, total = await self.rclone.size(panel.remote, join_path(panel.path, entry.name))
+            count, total = await self.rclone.size(orig_remote, join_path(orig_path, entry.name))
         except RcloneError as err:
-            panel.show_dir_size(entry, "?")
+            if panel.remote == orig_remote and panel.path == orig_path:
+                panel.show_dir_size(entry, "?")
             self.notify(str(err), title=f"Size of {entry.name}", severity="error")
             return
-        panel.show_dir_size(entry, format_size(total))
+        if panel.remote == orig_remote and panel.path == orig_path:
+            panel.show_dir_size(entry, format_size(total))
         self.notify(f"{plural(count, 'file')}, {format_size(total)}", title=f"{entry.name}/", timeout=5)
 
     # -- make directory / rename ---------------------------------------------
@@ -900,6 +931,7 @@ class RcloneCommander(App):
         panel = self.active_panel
         if not panel:
             return
+        orig_remote, orig_path = panel.remote, panel.path
 
         async def create(name: Optional[str]) -> None:
             if not name:
@@ -909,11 +941,12 @@ class RcloneCommander(App):
                 self.notify("Invalid directory name.", severity="warning")
                 return
             try:
-                await self.rclone.mkdir(panel.remote, join_path(panel.path, clean))
+                await self.rclone.mkdir(orig_remote, join_path(orig_path, clean))
             except RcloneError as err:
                 self.notify(str(err), title=f"Cannot create {clean}", severity="error")
                 return
-            panel.load(focus=clean.split("/")[0], keep_state=True)
+            if panel.remote == orig_remote and panel.path == orig_path:
+                panel.load(focus=clean.split("/")[0], keep_state=True)
 
         self.push_screen(InputModal("Create directory", placeholder="Directory name"), create)
 
@@ -922,9 +955,13 @@ class RcloneCommander(App):
         entry = panel.current_entry if panel else None
         if not panel or entry is None:
             return
+        orig_remote, orig_path = panel.remote, panel.path
 
         async def rename(new_name: Optional[str]) -> None:
             if not new_name or new_name == entry.name:
+                return
+            if new_name in (".", ".."):
+                self.notify("Invalid name.", severity="warning")
                 return
             if "/" in new_name:
                 self.notify("Use F6 to move to another directory.", severity="warning")
@@ -933,13 +970,14 @@ class RcloneCommander(App):
                 self.notify(f"{new_name} already exists.", severity="error")
                 return
             try:
-                await self.rclone.moveto(panel.remote, join_path(panel.path, entry.name),
-                                         join_path(panel.path, new_name))
+                await self.rclone.moveto(orig_remote, join_path(orig_path, entry.name),
+                                         join_path(orig_path, new_name))
             except RcloneError as err:
                 self.notify(str(err), title=f"Cannot rename {entry.name}", severity="error")
                 return
-            panel.selected.discard(entry.name)
-            panel.load(focus=new_name, keep_state=True)
+            if panel.remote == orig_remote and panel.path == orig_path:
+                panel.selected.discard(entry.name)
+                panel.load(focus=new_name, keep_state=True)
 
         self.push_screen(InputModal(f"Rename {entry.name}", value=entry.name), rename)
 
@@ -969,6 +1007,7 @@ class RcloneCommander(App):
 
     async def _delete(self, panel: FileListView, entries: List[FileEntry]) -> None:
         self._cancel_requested = False
+        remote, path = panel.remote, panel.path
         modal = ProgressModal("Deleting", self._request_cancel)
         await self.push_screen(modal)
         done = 0
@@ -979,13 +1018,23 @@ class RcloneCommander(App):
                     break
                 modal.set_step(f"{entry.name}{'/' if entry.is_dir else ''}")
                 modal.set_overall(done * 100 / len(entries), f"{done} / {len(entries)} deleted")
+                self._active_task = asyncio.create_task(
+                    self.rclone.delete(remote, join_path(path, entry.name), entry.is_dir)
+                )
                 try:
-                    await self.rclone.delete(panel.remote, join_path(panel.path, entry.name), entry.is_dir)
+                    await self._active_task
+                except asyncio.CancelledError:
+                    if self._cancel_requested:
+                        break
+                    raise
                 except RcloneError as err:
                     error = f"{entry.name}: {err}"
                     break
+                finally:
+                    self._active_task = None
                 done += 1
         finally:
+            self._active_task = None
             self._busy = False
             modal.dismiss()
         panel.load(keep_state=True)
@@ -1018,9 +1067,18 @@ class RcloneCommander(App):
         entries = src.get_selected_entries()
         if not entries:
             return
-        if src.remote == dst.remote and src.path.rstrip("/") == dst.path.rstrip("/"):
-            self.notify("Source and destination are the same directory.", severity="warning")
-            return
+        if src.remote == dst.remote:
+            src_norm = src.path.rstrip("/")
+            dst_norm = dst.path.rstrip("/")
+            if src_norm == dst_norm:
+                self.notify("Source and destination are the same directory.", severity="warning")
+                return
+            for entry in entries:
+                if entry.is_dir:
+                    dir_norm = join_path(src.path, entry.name).rstrip("/")
+                    if dst_norm == dir_norm or dst_norm.startswith(dir_norm + "/"):
+                        self.notify(f"Cannot {op} {entry.name}/ into itself.", severity="warning")
+                        return
 
         verb = "Copy" if op == "copy" else "Move"
         confirm = self.app_config.confirm_copy if op == "copy" else self.app_config.confirm_move
@@ -1052,6 +1110,8 @@ class RcloneCommander(App):
 
     def _request_cancel(self) -> None:
         self._cancel_requested = True
+        if self._active_task and not self._active_task.done():
+            self._active_task.cancel()
         if self._transfer:
             self._transfer.cancel()
 
@@ -1064,49 +1124,130 @@ class RcloneCommander(App):
 
         files = [e for e in entries if not e.is_dir]
         dirs = [e for e in entries if e.is_dir]
-        steps: List[Tuple[str, Transfer, Optional[FileEntry]]] = []
-        if files:
-            label = files[0].name if len(files) == 1 else plural(len(files), "file")
-            steps.append((label, self.rclone.transfer(
-                op, self.rclone.spec(src_remote, src_path), self.rclone.spec(dst_remote, dst_path),
-                files=[f.name for f in files], stats_interval=self.app_config.progress_stats_interval), None))
-        for d in dirs:
-            extra = ["--delete-empty-src-dirs"] if op == "move" else []
-            steps.append((d.name + "/", self.rclone.transfer(
-                op, self.rclone.spec(src_remote, join_path(src_path, d.name)),
-                self.rclone.spec(dst_remote, join_path(dst_path, d.name)),
-                stats_interval=self.app_config.progress_stats_interval, extra_args=extra), d))
 
         modal = ProgressModal(f"{verb} → {dst.location()}", self._request_cancel)
         await self.push_screen(modal)
         started = time.monotonic()
         total_bytes = 0
         total_files = 0
+        total_errors = 0
         failure = ""
         cancelled_step: Optional[Tuple[str, Optional[FileEntry]]] = None
+        cancelled_during_sizing = False
+        steps: List[Tuple[str, Transfer, Optional[FileEntry], int, int]] = []
         try:
-            for index, (label, transfer, dir_entry) in enumerate(steps, 1):
-                if self._cancel_requested:
-                    break
-                prefix = f"Step {index} of {len(steps)}: " if len(steps) > 1 else ""
-                modal.set_step(f"{prefix}{label}")
-                modal.set_overall(0, "Starting…")
-                modal.clear_files()
-                self._transfer = transfer
-                result = await transfer.run(modal.update_transfer)
-                self._transfer = None
-                if result.stats:
-                    total_bytes += result.stats.bytes
-                    total_files += result.stats.transfers
-                if result.cancelled or self._cancel_requested:
-                    cancelled_step = (label, dir_entry)
-                    break
-                if not result.ok:
-                    failure = f"{label}: {result.error}"
-                    break
-                if op == "move" and dir_entry is not None:
-                    await self.rclone.rmdir_quiet(src_remote, join_path(src_path, dir_entry.name))
+            dir_sizes: Dict[str, Tuple[int, int]] = {}
+            if dirs:
+                modal.set_overall(0, "Scanning…")
+                for idx, d in enumerate(dirs, 1):
+                    if self._cancel_requested:
+                        cancelled_during_sizing = True
+                        break
+                    size_label = (f"Calculating size ({idx}/{len(dirs)}): {d.name}/"
+                                  if len(dirs) > 1 else f"Calculating size: {d.name}/")
+                    modal.set_step(size_label)
+                    self._active_task = asyncio.create_task(
+                        self.rclone.size(src_remote, join_path(src_path, d.name))
+                    )
+                    try:
+                        dir_sizes[d.name] = await self._active_task
+                    except asyncio.CancelledError:
+                        if self._cancel_requested:
+                            cancelled_during_sizing = True
+                            break
+                        raise
+                    except RcloneError:
+                        dir_sizes[d.name] = (0, 0)
+                    finally:
+                        self._active_task = None
+
+            if not cancelled_during_sizing:
+                started = time.monotonic()
+                if files:
+                    label = files[0].name if len(files) == 1 else plural(len(files), "file")
+                    files_bytes = sum(max(0, f.size) for f in files)
+                    steps.append((label, self.rclone.transfer(
+                        op, self.rclone.spec(src_remote, src_path), self.rclone.spec(dst_remote, dst_path),
+                        files=[f.name for f in files], stats_interval=self.app_config.progress_stats_interval),
+                        None, len(files), files_bytes))
+                for d in dirs:
+                    extra = ["--create-empty-src-dirs"]
+                    if op == "move":
+                        extra.append("--delete-empty-src-dirs")
+                    d_files, d_bytes = dir_sizes.get(d.name, (0, 0))
+                    steps.append((d.name + "/", self.rclone.transfer(
+                        op, self.rclone.spec(src_remote, join_path(src_path, d.name)),
+                        self.rclone.spec(dst_remote, join_path(dst_path, d.name)),
+                        stats_interval=self.app_config.progress_stats_interval, extra_args=extra),
+                        d, d_files, d_bytes))
+
+                for index, (label, transfer, dir_entry, step_files, step_bytes) in enumerate(steps, 1):
+                    if self._cancel_requested:
+                        break
+                    rem_files = sum(s[3] for s in steps[index:])
+                    rem_bytes = sum(s[4] for s in steps[index:])
+                    expected_total_bytes = total_bytes + step_bytes + rem_bytes
+                    initial_pct = (min(100, int(total_bytes * 100 / expected_total_bytes))
+                                   if expected_total_bytes > 0 else 0)
+                    initial_stats = (f"{format_size(total_bytes)} / {format_size(expected_total_bytes)} · Starting…"
+                                     if expected_total_bytes > 0 else "Starting…")
+
+                    prefix = f"Step {index} of {len(steps)}: " if len(steps) > 1 else ""
+                    modal.set_step(f"{prefix}{label}")
+                    modal.set_overall(initial_pct, initial_stats)
+                    modal.clear_files()
+
+                    base_bytes = total_bytes
+                    base_files = total_files
+                    base_errors = total_errors
+
+                    def on_step_progress(
+                        data: progress_parser.ProgressData,
+                        cb: int = base_bytes,
+                        cf: int = base_files,
+                        ce: int = base_errors,
+                        sb: int = step_bytes,
+                        sf: int = step_files,
+                        rb: int = rem_bytes,
+                        rf: int = rem_files,
+                    ) -> None:
+                        modal.update_transfer(progress_parser.aggregate_progress(
+                            data,
+                            completed_bytes=cb,
+                            completed_files=cf,
+                            completed_errors=ce,
+                            step_known_bytes=sb,
+                            step_known_files=sf,
+                            remaining_bytes=rb,
+                            remaining_files=rf,
+                        ))
+
+                    self._transfer = transfer
+                    result = await transfer.run(on_step_progress)
+                    self._transfer = None
+                    if result.stats:
+                        total_bytes += result.stats.bytes
+                        total_files += result.stats.transfers
+                        total_errors += result.stats.errors
+                    if result.cancelled or self._cancel_requested:
+                        cancelled_step = (label, dir_entry)
+                        break
+                    if not result.ok:
+                        failure = f"{label}: {result.error}"
+                        break
+                    if dir_entry is not None:
+                        if not result.stats or result.stats.transfers == 0:
+                            try:
+                                await self.rclone.mkdir(dst_remote, join_path(dst_path, dir_entry.name))
+                            except RcloneError as err:
+                                failure = f"{label}: {err}"
+                                break
+                        if op == "move":
+                            await self.rclone.rmdir_quiet(src_remote, join_path(src_path, dir_entry.name))
         finally:
+            for _, transfer, _, _, _ in steps:
+                transfer.cleanup()
+            self._active_task = None
             self._transfer = None
             self._busy = False
             modal.dismiss()
@@ -1116,9 +1257,13 @@ class RcloneCommander(App):
         if op == "move":
             src.load(keep_state=True)
 
-        if cancelled_step is not None:
+        if cancelled_during_sizing:
+            self.notify(f"{verb} cancelled", severity="warning")
+        elif cancelled_step is not None:
             self.notify(f"{verb} cancelled", severity="warning")
             await self._offer_partial_cleanup(dst_remote, dst_path, files, cancelled_step[1])
+        elif self._cancel_requested:
+            self.notify(f"{verb} cancelled", severity="warning")
         elif failure:
             self.notify(failure, title=f"{verb} failed", severity="error", timeout=10)
         else:
@@ -1147,12 +1292,16 @@ class RcloneCommander(App):
         async def cleanup(ok: Optional[bool]) -> None:
             if not ok:
                 return
+            self._busy = True
             failed = 0
-            for item in partials:
-                try:
-                    await self.rclone.delete(remote, item, is_dir=False)
-                except RcloneError:
-                    failed += 1
+            try:
+                for item in partials:
+                    try:
+                        await self.rclone.delete(remote, item, is_dir=False)
+                    except RcloneError:
+                        failed += 1
+            finally:
+                self._busy = False
             self.notify(f"Removed {len(partials) - failed} partial file(s)"
                         + (f", {failed} failed" if failed else ""), timeout=4)
             for panel in (self.left_panel, self.right_panel):

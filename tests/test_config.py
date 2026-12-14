@@ -41,3 +41,27 @@ def test_set_user_option_keeps_comments(tmp_path):
     cfg = config.load_app_config(paths=[str(f)])
     assert cfg.debug is True and cfg.show_hidden is False and cfg.confirm_copy is False
     assert text.index("debug = true") < text.index("[Display]")
+
+
+def test_malformed_config_falls_back_to_defaults(tmp_path):
+    bad = tmp_path / "bad.ini"
+    bad.write_text("not a valid ini header\nkey = val\n")
+    cfg = config.load_app_config(paths=[str(bad)])
+    assert cfg.key_copy == "f5"
+    assert cfg.confirm_delete is True
+
+
+def test_relative_local_default_path_is_normalized(tmp_path):
+    f = tmp_path / "c.ini"
+    f.write_text("[General]\nlocal_default_path = .\n")
+    cfg = config.load_app_config(paths=[str(f)])
+    assert cfg.local_default_path.startswith("/")
+
+
+def test_set_user_option_case_insensitive_and_bare_filename(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    f = tmp_path / "bare.ini"
+    f.write_text("[Display]\nShow_Hidden = true\n")
+    assert config.set_user_option("Display", "show_hidden", "false", "bare.ini")
+    assert f.read_text().count("hidden") == 1
+    assert config.load_app_config(paths=[str(f)]).show_hidden is False
