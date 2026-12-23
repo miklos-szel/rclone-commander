@@ -29,9 +29,12 @@ classifiers = [
 keywords = ["rclone", "tui", "file-manager", "commander"]
 
 dependencies = [
-    "textual>=0.40.0",
+    "textual>=4.0.0",
     "rich>=13.0.0",
 ]
+
+[project.optional-dependencies]
+test = ["pytest"]
 
 [project.urls]
 Homepage = "https://github.com/miklos-szel/rclone-commander"

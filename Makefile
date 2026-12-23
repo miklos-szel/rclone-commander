@@ -20,7 +20,7 @@ help:
 	@echo "  make clean      - Remove build artifacts"
 	@echo "  make install    - Install package locally in venv"
 	@echo "  make dev        - Install in development mode in venv"
-	@echo "  make test       - Run tests (if available)"
+	@echo "  make test       - Run tests (requires rclone)"
 	@echo "  make lint       - Run linting checks"
 	@echo ""
 
@@ -81,7 +81,8 @@ deps: venv
 
 test: venv
 	@echo "Running tests..."
-	$(PYTHON3) -m pytest tests/ -v || echo "No tests found"
+	$(PIP3) install -q -e ".[test]"
+	$(PYTHON3) -m pytest tests/ -v
 
 lint: venv
 	@echo "Running linting checks..."
