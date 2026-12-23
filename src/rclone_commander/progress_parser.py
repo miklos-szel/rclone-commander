@@ -58,58 +58,10 @@ FILES_PATTERN = re.compile(
 )
 
 # Example: " * filename.mp4:  6% /233.367Mi, 817.618Ki/s, 4m33s"
+# Newer rclone: " * filename.mp4: 12% / 8.583 MiB, 1.090 MiB/s, 6s"
 TRANSFERRING_PATTERN = re.compile(
-    r'\*\s+(.+?):\s+(\d+)%\s+/([\d.]+\w+),\s+([\d.]+\s*\w+/s),\s+(.+)'
+    r'\*\s+(.+?):\s+(\d+)%\s+/\s*([\d.]+\s*\w+),\s+([\d.]+\s*\w*/s),\s+(.+)'
 )
-
-
-def parse_progress_line(line: str, current_data: Optional[ProgressData] = None) -> Optional[ProgressData]:
-    """Parse a single line from rclone log and update progress data.
-
-    Args:
-        line: A line from the rclone log file
-        current_data: The current ProgressData to update (or None to create new)
-
-    Returns:
-        Updated ProgressData if the line contained progress info, None otherwise
-    """
-    if current_data is None:
-        current_data = ProgressData()
-
-    line = line.strip()
-
-    # Try to match the transferred bytes line
-    match = TRANSFERRED_PATTERN.search(line)
-    if match:
-        return current_data._replace(
-            transferred_str=match.group(1),
-            total_str=match.group(2),
-            overall_percentage=int(match.group(3)),
-            overall_speed=match.group(4),
-            overall_eta=match.group(5)
-        )
-
-    # Try to match the files transferred line
-    match = FILES_PATTERN.search(line)
-    if match:
-        return current_data._replace(
-            files_transferred=int(match.group(1)),
-            total_files=int(match.group(2))
-        )
-
-    # Try to match the current file transfer line
-    match = TRANSFERRING_PATTERN.search(line)
-    if match:
-        return current_data._replace(
-            current_file=match.group(1).strip(),
-            file_percentage=int(match.group(2)),
-            file_size=match.group(3),
-            file_speed=match.group(4),
-            file_eta=match.group(5).strip()
-        )
-
-    # Line didn't match any pattern
-    return None
 
 
 def parse_log_content(content: str) -> Optional[ProgressData]:
