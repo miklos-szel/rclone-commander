@@ -21,9 +21,10 @@ import logging
 import threading
 import time
 import asyncio
-from typing import Optional, List, Dict, Set
+from typing import Optional, List, Dict, Set, Tuple
 
 from textual.app import App, ComposeResult
+from textual.coordinate import Coordinate
 from textual.containers import Horizontal, Vertical, Container, Grid, Center
 from textual.widgets import Header, Footer, Static, ListView, ListItem, Label, Button, DataTable, ProgressBar, Input
 from textual.binding import Binding
@@ -66,6 +67,7 @@ class FileListView(DataTable):
     """A data table for displaying files and directories."""
 
     BORDER_TITLE = "Files"
+    MAX_ROW_REMOVALS = 200
     current_path = reactive("")
     remote_name = reactive("")
 
@@ -101,6 +103,10 @@ class FileListView(DataTable):
         self._config_path = config_path
         self._extra_flags = extra_flags
         self._needs_initial_load = True
+        # What the table currently shows, so updates only touch rows that changed:
+        # one (entry, selected) pair per row, with None as the entry for ".."
+        self._shown_rows: List[Tuple[Optional[rclone_wrapper.FileEntry], bool]] = []
+        self._shown_location: Optional[Tuple[str, str]] = None
         self.show_header = False
         self.cursor_type = "row"
         self._last_dir_entered = ""  # Track last directory we entered
@@ -147,60 +153,86 @@ class FileListView(DataTable):
         self.border_title = f"{self.remote_name}:{path}" if path else f"{self.remote_name}:/"
 
     def set_entries(self, entries: List[rclone_wrapper.FileEntry]) -> None:
-        """Update the file list with new entries."""
-        logger.debug(f"set_entries: Loading {len(entries)} entries")
-        logger.debug(f"set_entries: current_path='{self.current_path}'")
-        logger.debug(f"set_entries: _last_dir_entered='{self._last_dir_entered}'")
+        """Show a directory listing.
 
-        # Sort directories first, then files - THIS ORDER MUST MATCH THE DISPLAY
-        dirs = sorted([e for e in entries if e.is_dir], key=lambda x: x.name.lower())
-        files = sorted([e for e in entries if not e.is_dir], key=lambda x: x.name.lower())
+        Refreshing the directory already on screen keeps the selection, cursor and
+        scroll position, and repaints only the rows that changed.
+        """
+        location = (self.remote_name, self.current_path)
+        same_location = location == self._shown_location
+        focus_name = self._last_dir_entered
+        self._last_dir_entered = ""
+        old_row = self.cursor_row
+        if same_location and not focus_name:
+            index = old_row - self.row_offset
+            if 0 <= index < len(self.entries):
+                focus_name = self.entries[index].name
 
-        # Store sorted entries so indices match the display
-        self.entries = dirs + files
-        logger.debug(f"set_entries: Stored {len(self.entries)} sorted entries (dirs={len(dirs)}, files={len(files)})")
+        # Directories first, then files. Indices into self.entries match the display.
+        self.entries = sorted(entries, key=lambda e: (not e.is_dir, e.name.lower()))
+        self._shown_location = location
+        if same_location:
+            self.selected_items &= {e.name for e in self.entries}
+        else:
+            self.selected_items.clear()
+        logger.debug(f"set_entries: {len(self.entries)} entries in {location}, same_location={same_location}")
 
-        self.selected_items.clear()
+        with self.app.batch_update():
+            self._sync_rows(rebuild=not same_location)
 
-        # Clear existing rows
-        self.clear()
-
-        # Add parent directory if not at root
-        # For local filesystem, root is "/"; for remotes, root is ""
-        offset = self.row_offset
-        if offset:
-            self.add_row("[cyan]..[/cyan]", "")
-            logger.debug("set_entries: Added '..' row at position 0")
-
-        # Find the row for the last directory we came from
-        target_row = 0
-        if self._last_dir_entered:
+            target_row = old_row if same_location else 0
             for i, entry in enumerate(self.entries):
-                if entry.name == self._last_dir_entered:
-                    target_row = i + offset
-                    logger.debug(f"set_entries: Found last dir '{self._last_dir_entered}' at row {target_row}")
+                if entry.name == focus_name:
+                    target_row = i + self.row_offset
                     break
-            self._last_dir_entered = ""  # Clear after use
+            target_row = max(0, min(target_row, self.row_count - 1))
+            if target_row != self.cursor_row:
+                self.move_cursor(row=target_row)
 
-        row_num = offset
-        for i, entry in enumerate(self.entries):
-            if entry.is_dir:
-                name_text = f"[bold blue]{entry.name}/[/bold blue]"
-                self.add_row(name_text, "")
-                logger.debug(f"set_entries: Added dir '{entry.name}' at row {row_num} (index {i})")
-            else:
-                size = rclone_wrapper.format_size(entry.size, entry.is_dir)
-                name_text = entry.name
-                # Left-align the size column (fixed 8-char width)
-                size_text = Text(size, style="dim", justify="left")
-                self.add_row(name_text, size_text)
-                logger.debug(f"set_entries: Added file '{entry.name}' at row {row_num} (index {i})")
-            row_num += 1
+    def _sync_rows(self, rebuild: bool = False) -> None:
+        """Make the table match self.entries and self.selected_items.
 
-        # Position cursor on target row
-        if target_row > 0 and target_row < self.row_count:
-            self.move_cursor(row=target_row)
-            logger.debug(f"set_entries: Moved cursor to row {target_row}")
+        Args:
+            rebuild: Start from an empty table (which also resets cursor and scroll)
+                instead of updating the existing rows in place.
+        """
+        rows: List[Tuple[Optional[rclone_wrapper.FileEntry], bool]] = []
+        if self.row_offset:
+            rows.append((None, False))
+        rows.extend((entry, entry.name in self.selected_items) for entry in self.entries)
+
+        # Removing rows one at a time is slow, so large removals rebuild instead
+        if rebuild or len(self._shown_rows) - len(rows) > self.MAX_ROW_REMOVALS:
+            self.clear()
+            self._shown_rows = []
+
+        old_rows = self._shown_rows
+        for i, (old, new) in enumerate(zip(old_rows, rows)):
+            if old != new:
+                name, size = self._row_cells(*new)
+                self.update_cell_at(Coordinate(i, 0), name, update_width=True)
+                self.update_cell_at(Coordinate(i, 1), size)
+        for row in rows[len(old_rows):]:
+            self.add_row(*self._row_cells(*row))
+        for i in range(len(old_rows) - 1, len(rows) - 1, -1):
+            row_key, _ = self.coordinate_to_cell_key(Coordinate(i, 0))
+            self.remove_row(row_key)
+        self._shown_rows = rows
+
+    @staticmethod
+    def _row_cells(entry: Optional[rclone_wrapper.FileEntry], selected: bool) -> Tuple[Text, Text]:
+        """Render the name and size cells of a row (None is the ".." row).
+
+        Names are Text objects, so brackets in them are never read as markup.
+        """
+        if entry is None:
+            return Text("..", style="cyan"), Text("")
+        if entry.is_dir:
+            return Text(f"{entry.name}/", style="black on blue" if selected else "bold blue"), Text("")
+        return (
+            Text(entry.name, style="black on white" if selected else ""),
+            Text(rclone_wrapper.format_size(entry.size), style="dim", justify="left"),
+        )
 
     def action_select_cursor(self) -> None:
         """Handle Enter key - navigate into directory or open file."""
@@ -341,47 +373,9 @@ class FileListView(DataTable):
 
         logger.debug(f"  selected_items after: {self.selected_items}")
 
-        # Refresh the entire table to ensure markers are in sync
-        logger.debug("  Calling _refresh_all_items()")
-        self._refresh_all_items()
+        self._sync_rows()
         logger.debug("toggle_selection: END")
         logger.debug("=" * 60)
-
-    def _refresh_all_items(self) -> None:
-        """Refresh all items to update selection markers."""
-        offset = self.row_offset
-        logger.debug(f"_refresh_all_items: offset={offset}, entries={len(self.entries)}")
-
-        for i, entry in enumerate(self.entries):
-            row_index = i + offset
-            logger.debug(f"  Refreshing row {row_index}: '{entry.name}' (selected={entry.name in self.selected_items})")
-            self._refresh_item_display(row_index, entry)
-
-    def _refresh_item_display(self, row_index: int, entry: rclone_wrapper.FileEntry) -> None:
-        """Refresh the display of a single item."""
-        is_selected = entry.name in self.selected_items
-
-        # Use inverted colors for selected items instead of a marker
-        if entry.is_dir:
-            if is_selected:
-                name = f"[black on blue]{entry.name}/[/black on blue]"
-            else:
-                name = f"[bold blue]{entry.name}/[/bold blue]"
-            size = ""
-        else:
-            size_str = rclone_wrapper.format_size(entry.size, entry.is_dir)
-            if is_selected:
-                name = f"[black on white]{entry.name}[/black on white]"
-            else:
-                name = entry.name
-            # Left-align the size column (fixed 8-char width)
-            size = Text(size_str, style="dim", justify="left")
-
-        logger.debug(f"_refresh_item_display: row={row_index}, name='{entry.name}', selected={'YES' if is_selected else 'NO'}")
-
-        # Update the row
-        self.update_cell_at((row_index, 0), name)
-        self.update_cell_at((row_index, 1), size)
 
     def get_selected_entries(self) -> List[rclone_wrapper.FileEntry]:
         """Get all selected entries, or current entry if none selected."""
@@ -502,6 +496,49 @@ class RemoteSelectionScreen(ModalScreen):
         self.dismiss(None)
 
 
+def set_static_text(widget: Static, text: Text) -> None:
+    """Update a Static only if its text changed, since every update costs a layout."""
+    if getattr(widget, "_last_text", None) != text.plain:
+        widget._last_text = text.plain
+        widget.update(text)
+
+
+class FileProgressRow(Vertical):
+    """Name, progress bar and stats of one file. Reused for file after file."""
+
+    def __init__(self) -> None:
+        super().__init__(classes="file-progress-item")
+        self.filename: Optional[str] = None
+        self._name = Static(classes="file-progress-name")
+        self._bar = ProgressBar(total=100, show_eta=False, classes="file-progress-bar")
+        self._stats = Static(classes="file-progress-stats")
+
+    def compose(self) -> ComposeResult:
+        yield self._name
+        yield self._bar
+        yield self._stats
+
+    def show_file(self, file_prog: Optional[progress_parser.FileProgress], show_bar: bool = True) -> None:
+        """Show a file's progress, or hide the row if there is no file."""
+        self.display = file_prog is not None
+        self.filename = file_prog.filename if file_prog else None
+        if file_prog is None:
+            return
+        stats = []
+        if file_prog.percentage > 0:
+            stats.append(f"{file_prog.percentage}%")
+        if file_prog.size:
+            stats.append(f"Size: {file_prog.size}")
+        if file_prog.speed:
+            stats.append(f"Speed: {file_prog.speed}")
+        if file_prog.eta:
+            stats.append(f"ETA: {file_prog.eta}")
+        set_static_text(self._name, Text(file_prog.filename, style="cyan"))
+        set_static_text(self._stats, Text(" | ".join(stats)))
+        self._bar.display = show_bar
+        self._bar.update(progress=file_prog.percentage)
+
+
 class ProgressModal(ModalScreen):
     """Modal screen showing file operation progress."""
 
@@ -615,6 +652,7 @@ class ProgressModal(ModalScreen):
         self.stop_event = None  # Will be set by the operation
         self.cancelled = False
         self.current_dst_path = None  # Track destination for cleanup
+        self._file_rows: List[FileProgressRow] = []
 
     def compose(self) -> ComposeResult:
         """Compose the modal dialog."""
@@ -645,22 +683,33 @@ class ProgressModal(ModalScreen):
         self.current_file_num = file_num
 
         # Update file counter
-        self.query_one("#progress-counter", Static).update(f"File {file_num} of {self.total_files}")
+        set_static_text(self.query_one("#progress-counter", Static), Text(f"File {file_num} of {self.total_files}"))
 
         # Don't update overall progress bar here - let rclone stats handle it
         # This prevents showing 100% when starting a single file transfer
 
-        # Show a simple file progress in the container
-        container = self.query_one("#file-progress-container", Vertical)
-        container.remove_children()
+        self._show_files([progress_parser.FileProgress(filename=filename)], show_bar=False)
 
-        # Add a simple file name display
-        file_container = Vertical(classes="file-progress-item")
-        file_name = Static(f"[cyan]{filename}[/cyan]", classes="file-progress-name")
+    def _show_files(self, files, show_bar: bool = True) -> None:
+        """Show these files in the existing rows, mounting more only when needed.
 
-        # Mount the container first, then its children
-        container.mount(file_container)
-        file_container.mount(file_name)
+        A file keeps its row for as long as it is transferring, so rows don't jump.
+        """
+        by_name = {f.filename: f for f in files}
+        slots = [by_name.pop(row.filename, None) for row in self._file_rows]
+        waiting = list(by_name.values())
+        for i, slot in enumerate(slots):
+            if slot is None and waiting:
+                slots[i] = waiting.pop(0)
+
+        for row, file_prog in zip(self._file_rows, slots):
+            row.show_file(file_prog, show_bar)
+        if waiting:
+            new_rows = [FileProgressRow() for _ in waiting]
+            for row, file_prog in zip(new_rows, waiting):
+                row.show_file(file_prog, show_bar)
+            self._file_rows.extend(new_rows)
+            self.query_one("#file-progress-container", Vertical).mount(*new_rows)
 
     def update_from_progress_data(self, progress_data, file_num: int) -> None:
         """Update the progress display from parsed rclone progress data.
@@ -669,8 +718,6 @@ class ProgressModal(ModalScreen):
             progress_data: ProgressData from progress_parser
             file_num: Current file number (1-indexed)
         """
-        from . import progress_parser
-
         # Update overall progress bar (always shown)
         if progress_data.overall_percentage > 0:
             self.query_one("#progress-overall-bar", ProgressBar).update(progress=progress_data.overall_percentage)
@@ -686,53 +733,15 @@ class ProgressModal(ModalScreen):
 
         if overall_stats_parts:
             overall_stats = " | ".join(overall_stats_parts)
-            self.query_one("#progress-overall-stats", Static).update(overall_stats)
+            set_static_text(self.query_one("#progress-overall-stats", Static), Text(overall_stats))
 
         # Update file counter
         counter_text = f"File {file_num} of {self.total_files}"
         if progress_data.files_transferred > 0:
             counter_text = f"{progress_data.files_transferred} / {progress_data.total_files} files completed"
-        self.query_one("#progress-counter", Static).update(counter_text)
+        set_static_text(self.query_one("#progress-counter", Static), Text(counter_text))
 
-        # Update individual file progress bars
-        container = self.query_one("#file-progress-container", Vertical)
-
-        # Clear existing widgets
-        container.remove_children()
-
-        # Add progress widgets for each transferring file
-        if progress_data.transferring_files:
-            for file_prog in progress_data.transferring_files:
-                # Create a container for this file's progress
-                file_container = Vertical(classes="file-progress-item")
-
-                # Mount the container first
-                container.mount(file_container)
-
-                # File name
-                file_name = Static(f"[cyan]{file_prog.filename}[/cyan]", classes="file-progress-name")
-                file_container.mount(file_name)
-
-                # Progress bar
-                progress_bar = ProgressBar(total=100, show_eta=False, classes="file-progress-bar")
-                progress_bar.update(progress=file_prog.percentage)
-                file_container.mount(progress_bar)
-
-                # Stats line
-                stats_parts = []
-                if file_prog.percentage > 0:
-                    stats_parts.append(f"{file_prog.percentage}%")
-                if file_prog.size:
-                    stats_parts.append(f"Size: {file_prog.size}")
-                if file_prog.speed:
-                    stats_parts.append(f"Speed: {file_prog.speed}")
-                if file_prog.eta:
-                    stats_parts.append(f"ETA: {file_prog.eta}")
-
-                if stats_parts:
-                    stats_text = " | ".join(stats_parts)
-                    stats_widget = Static(stats_text, classes="file-progress-stats")
-                    file_container.mount(stats_widget)
+        self._show_files(progress_data.transferring_files)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         """Handle cancel button press."""
@@ -762,7 +771,7 @@ class ProgressModal(ModalScreen):
 
     def update_status_text(self, message: str) -> None:
         """Update a status message in the modal."""
-        self.query_one("#progress-overall-stats", Static).update(f"[red]{message}[/red]")
+        set_static_text(self.query_one("#progress-overall-stats", Static), Text(message, style="red"))
 
 
 class ConfirmationModal(ModalScreen[bool]):
@@ -1156,7 +1165,6 @@ def monitor_progress_log(app: App, log_path: str, progress_modal: ProgressModal,
                 if progress_data:
                     # Update the modal from the main thread
                     app.call_from_thread(progress_modal.update_from_progress_data, progress_data, file_num)
-                    app.call_from_thread(app.refresh)
             else:
                 # No new content - check if we should keep waiting
                 wait_count += 1
@@ -1742,7 +1750,7 @@ class RcloneCommander(App):
             # Clear selections in source panel after successful copy
             if src_panel.file_list:
                 src_panel.file_list.selected_items.clear()
-                src_panel.file_list._refresh_all_items()
+                src_panel.file_list._sync_rows()
                 logger.debug("_do_copy_operation: Cleared selections in source panel")
         except Exception as e:
             # Ensure modal is dismissed on error
@@ -1905,7 +1913,7 @@ class RcloneCommander(App):
             # Clear selections in source panel after successful move
             if src_panel.file_list:
                 src_panel.file_list.selected_items.clear()
-                src_panel.file_list._refresh_all_items()
+                src_panel.file_list._sync_rows()
                 logger.debug("_do_move_operation: Cleared selections in source panel")
         except Exception as e:
             # Ensure modal is dismissed on error
@@ -1967,10 +1975,6 @@ class RcloneCommander(App):
 
     async def _do_delete_operation(self, entries: List[rclone_wrapper.FileEntry]) -> None:
         """Perform the actual delete operation."""
-        # Remember cursor position before deletion
-        file_list = self.active_panel.file_list
-        old_cursor_row = file_list.cursor_row
-
         # Show progress modal
         progress_modal = ProgressModal("Deleting Files", len(entries))
         await self.push_screen(progress_modal)
@@ -2011,13 +2015,6 @@ class RcloneCommander(App):
 
         # Refresh panel
         refresh_panel(self.active_panel, self.rclone_path, self.config_path, self.app_config.extra_rclone_flags)
-
-        # Restore cursor position (keep it on the same row, which will now show the next file)
-        # Make sure we don't go past the end of the list
-        if file_list.row_count > 0:
-            new_cursor_row = min(old_cursor_row, file_list.row_count - 1)
-            file_list.move_cursor(row=new_cursor_row)
-            logger.debug(f"_do_delete_operation: Restored cursor to row {new_cursor_row}")
 
     def action_make_directory(self) -> None:
         """Create a new directory in the active panel."""
