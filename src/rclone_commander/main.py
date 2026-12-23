@@ -123,6 +123,11 @@ class FileListView(DataTable):
             )
             self.set_entries(entries)
 
+    @property
+    def row_offset(self) -> int:
+        """Number of rows above the first entry: 1 when ".." is shown, else 0."""
+        return 1 if self.current_path and self.current_path != "/" else 0
+
     def on_focus(self) -> None:
         """Handle focus event - notify parent app which panel is active."""
         logger.debug(f"FileListView.on_focus: {self.remote_name} panel got focus")
@@ -162,11 +167,10 @@ class FileListView(DataTable):
 
         # Add parent directory if not at root
         # For local filesystem, root is "/"; for remotes, root is ""
-        offset = 0
-        if self.current_path and self.current_path != "/":
+        offset = self.row_offset
+        if offset:
             self.add_row("[cyan]..[/cyan]", "")
             logger.debug("set_entries: Added '..' row at position 0")
-            offset = 1
 
         # Find the row for the last directory we came from
         target_row = 0
@@ -259,7 +263,7 @@ class FileListView(DataTable):
 
         # Handle ".." (parent directory)
         # Only show ".." if not at root (root is "/" for local, "" for remotes)
-        if self.current_path and self.current_path != "/" and cursor_row == 0:
+        if self.row_offset and cursor_row == 0:
             # Remember the directory name we're leaving
             dir_parts = self.current_path.rstrip('/').split('/')
             if dir_parts:
@@ -278,7 +282,7 @@ class FileListView(DataTable):
             return
 
         # Navigate into directory
-        offset = 1 if (self.current_path and self.current_path != "/") else 0
+        offset = self.row_offset
         actual_index = cursor_row - offset
 
         if 0 <= actual_index < len(self.entries):
@@ -311,10 +315,10 @@ class FileListView(DataTable):
 
         # Don't allow selection on ".." row
         # Offset is 1 if we're showing ".." (not at root)
-        offset = 1 if (self.current_path and self.current_path != "/") else 0
+        offset = self.row_offset
         logger.debug(f"  offset: {offset}")
 
-        if self.current_path and self.current_path != "/" and self.cursor_row == 0:
+        if self.row_offset and self.cursor_row == 0:
             logger.debug("  ABORT: Cursor on '..' row")
             return
 
@@ -345,7 +349,7 @@ class FileListView(DataTable):
 
     def _refresh_all_items(self) -> None:
         """Refresh all items to update selection markers."""
-        offset = 1 if self.current_path else 0
+        offset = self.row_offset
         logger.debug(f"_refresh_all_items: offset={offset}, entries={len(self.entries)}")
 
         for i, entry in enumerate(self.entries):
@@ -388,7 +392,7 @@ class FileListView(DataTable):
         if not self.entries or self.cursor_row < 0:
             return []
 
-        offset = 1 if (self.current_path and self.current_path != "/") else 0
+        offset = self.row_offset
         actual_index = self.cursor_row - offset
 
         if 0 <= actual_index < len(self.entries):
@@ -1643,7 +1647,7 @@ class RcloneCommander(App):
         """Perform the actual copy operation with real-time progress (async version)."""
         # Show progress modal
         progress_modal = ProgressModal("Copying Files", len(entries))
-        self.push_screen(progress_modal)
+        await self.push_screen(progress_modal)  # Its widgets must exist before we update them
 
         # Cleanup old logs first
         rclone_wrapper.cleanup_old_logs("logs", self.app_config.progress_log_retention)
@@ -1803,7 +1807,7 @@ class RcloneCommander(App):
         """Perform the actual move operation with real-time progress (async version)."""
         # Show progress modal
         progress_modal = ProgressModal("Moving Files", len(entries))
-        self.push_screen(progress_modal)
+        await self.push_screen(progress_modal)  # Its widgets must exist before we update them
 
         # Cleanup old logs first
         rclone_wrapper.cleanup_old_logs("logs", self.app_config.progress_log_retention)
@@ -1949,19 +1953,19 @@ class RcloneCommander(App):
                     logger.debug("action_delete: User cancelled")
                     self.update_status("Delete cancelled")
                     return
-                self._do_delete_operation(entries)
+                self.run_worker(self._do_delete_operation(entries), exclusive=True)
 
             self.push_screen(
                 ConfirmationModal("Delete", num_files, num_dirs, total_size),
                 handle_confirmation
             )
         else:
-            self._do_delete_operation(entries)
+            self.run_worker(self._do_delete_operation(entries), exclusive=True)
 
         logger.debug("action_delete: END")
         logger.debug("=" * 60)
 
-    def _do_delete_operation(self, entries: List[rclone_wrapper.FileEntry]) -> None:
+    async def _do_delete_operation(self, entries: List[rclone_wrapper.FileEntry]) -> None:
         """Perform the actual delete operation."""
         # Remember cursor position before deletion
         file_list = self.active_panel.file_list
@@ -1969,14 +1973,12 @@ class RcloneCommander(App):
 
         # Show progress modal
         progress_modal = ProgressModal("Deleting Files", len(entries))
-        self.push_screen(progress_modal)
+        await self.push_screen(progress_modal)
 
         try:
             for i, entry in enumerate(entries, 1):
                 # Update progress display
                 progress_modal.update_progress(entry.name, i)
-                progress_modal.refresh()  # Force refresh of the modal
-                self.refresh()  # Force UI update
 
                 file_path = build_path(
                     self.active_panel.remote,
@@ -2055,7 +2057,7 @@ class RcloneCommander(App):
 
                 # Position cursor on the newly created directory
                 file_list = self.active_panel.file_list
-                offset = 1 if (file_list.current_path and file_list.current_path != "/") else 0  # Account for ".." row
+                offset = file_list.row_offset
 
                 # Find the new directory in the entries
                 for i, entry in enumerate(file_list.entries):
@@ -2141,7 +2143,7 @@ class RcloneCommander(App):
 
             # Search through entries (case-insensitive)
             search_lower = search_term.lower()
-            offset = 1 if file_list.current_path else 0
+            offset = file_list.row_offset
 
             for i, entry in enumerate(file_list.entries):
                 if entry.name.lower().startswith(search_lower):
