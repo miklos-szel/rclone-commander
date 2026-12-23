@@ -157,7 +157,7 @@ def load_app_config() -> AppConfig:
         'select_remote': 'f10',
         'toggle_select': 'space,insert',
         'refresh_panel': 'ctrl+r',
-        'show_dir_size': 'ctrl+i',
+        'show_dir_size': 'f3',
         # Status bar labels
         'copy_label': 'Copy',
         'move_label': 'Move',

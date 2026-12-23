@@ -111,7 +111,7 @@ navigate = enter
 select_remote = f10
 toggle_select = space,insert
 refresh_panel = ctrl+r
-show_dir_size = ctrl+i
+show_dir_size = f3
 ```
 
 ## Navigation & Key Bindings
@@ -178,7 +178,7 @@ show_dir_size = ctrl+i
 |-----|-----------|-------------|
 | **Ctrl+U** | Swap Panels | Exchange left and right panel contents |
 | **Ctrl+R** | Refresh Panel | Refresh current panel listing |
-| **Ctrl+I** | Directory Size | Show size information for selected directory |
+| **F3** | Directory Size | Show size information for selected directory |
 
 #### Application Control
 

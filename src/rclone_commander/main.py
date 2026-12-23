@@ -60,6 +60,13 @@ def setup_debug_logging(enabled: bool) -> None:
         logger.setLevel(logging.WARNING)
 
 
+def default_path(remote: str, local_default_path: str) -> str:
+    """Where to start browsing a remote: its root, or the configured path for local."""
+    if remote.lower() == "local":
+        return os.path.expanduser(local_default_path or "~")
+    return ""
+
+
 class FileListView(DataTable):
     """A data table for displaying files and directories."""
 
@@ -78,20 +85,7 @@ class FileListView(DataTable):
     def __init__(self, remote: str = "", rclone_path: str = "", config_path: str = "", extra_flags: str = "", local_default_path: str = "", *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.remote_name = remote
-        # For local remote, use configured default path (empty = home, / = root, or custom path)
-        # This ensures rclone interprets paths correctly
-        if remote.lower() == "local":
-            import os
-            if not local_default_path:
-                # Empty means home directory
-                self.current_path = os.path.expanduser("~")
-                logger.debug(f"FileListView.__init__: local remote, starting at home '{self.current_path}'")
-            else:
-                # Use configured path (could be / for root, or any other path)
-                self.current_path = local_default_path
-                logger.debug(f"FileListView.__init__: local remote, starting at configured path '{self.current_path}'")
-        else:
-            self.current_path = ""
+        self.current_path = default_path(remote, local_default_path)
         self.entries: List[rclone_wrapper.FileEntry] = []
         self.selected_items: Set[str] = set()
         self._rclone_path = rclone_path
@@ -168,6 +162,8 @@ class FileListView(DataTable):
                 await self.show_listing(remote, path, [])
             if (remote, path) == (self.remote_name, self.current_path):
                 self._update_title("error")
+            if remote.lower() == "local" and self.app.prompting_for_local:
+                return  # Expected: the prompt on screen offers to fix this
             self.app.report_error(f"Cannot open {remote}:{path or '/'}", e)
             return
         finally:
@@ -499,23 +495,22 @@ class RemoteSelectionScreen(ModalScreen):
 
     def __init__(self, remotes: List[str], current_remote: str):
         super().__init__()
-        self.remotes = ["local"] + remotes  # Add local as an option
+        # Always offer local, but only once if rclone.conf has it too
+        self.remotes = ["local"] + [remote for remote in remotes if remote != "local"]
         self.current_remote = current_remote
 
     def compose(self) -> ComposeResult:
         """Compose the modal dialog."""
         with Container(id="remote-dialog"):
             yield Static("Select Remote", id="remote-title")
-            # Must yield ListView first, then populate in on_mount
-            yield ListView(id="remote-list")
+            items = []
+            for remote in self.remotes:
+                marker = "[green]►[/green] " if remote == self.current_remote else "  "
+                items.append(ListItem(Label(f"{marker}{remote}")))
+            # Start on the current remote, so Enter works without moving first
+            current = self.remotes.index(self.current_remote) if self.current_remote in self.remotes else 0
+            yield ListView(*items, initial_index=current, id="remote-list")
             yield Static("Press Enter to select, Esc to cancel", id="remote-instructions")
-
-    def on_mount(self) -> None:
-        """Populate the list after mounting."""
-        remote_list = self.query_one("#remote-list", ListView)
-        for remote in self.remotes:
-            marker = "[green]►[/green] " if remote == self.current_remote else "  "
-            remote_list.append(ListItem(Label(f"{marker}{remote}")))
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         """Handle remote selection."""
@@ -1036,7 +1031,7 @@ class DirectorySizeModal(ModalScreen):
 
         with Container(id="dirsize-dialog"):
             yield Static("Directory Size", id="dirsize-title")
-            yield Static(f"[bold]{self.dir_name}[/bold]", id="dirsize-name")
+            yield Static(Text(self.dir_name, style="bold"), id="dirsize-name")
             yield Static(f"Files: {self.file_count}", id="dirsize-files")
             yield Static(f"Total Size: {size_str}", id="dirsize-size")
             yield Static("Press Enter or Esc to close", id="dirsize-instructions")
@@ -1229,6 +1224,7 @@ class RcloneCommander(App):
         logger.debug(f"  Quit:   {self.app_config.key_quit} -> quit")
         logger.debug("=" * 80)
 
+        self.prompting_for_local = False  # True while asking to add the [local] remote
         self.left_panel: Optional[FilePanel] = None
         self.right_panel: Optional[FilePanel] = None
         self.active_panel: Optional[FilePanel] = None
@@ -1340,6 +1336,7 @@ class RcloneCommander(App):
                 # Show modal to ask user
                 async def handle_local_remote_response(add_local: Optional[bool]) -> None:
                     """Handle user's response to add [local] remote."""
+                    self.prompting_for_local = False
                     if add_local:
                         # User wants to add [local] remote
                         success = config.add_local_remote(self.config_path)
@@ -1363,6 +1360,7 @@ class RcloneCommander(App):
                     # Mark as prompted (whether user said yes or no)
                     config.mark_local_remote_prompted()
 
+                self.prompting_for_local = True
                 self.push_screen(LocalRemoteMissingModal(), handle_local_remote_response)
             else:
                 # [local] exists, but mark as prompted anyway to avoid future checks
@@ -1821,7 +1819,9 @@ class RcloneCommander(App):
 
             if selected and self.active_panel and self.active_panel.file_list:
                 logger.debug(f"  Switching from '{self.active_panel.remote}' to '{selected}'")
-                self.active_panel.file_list.load(remote=selected, path="")
+                self.active_panel.file_list.load(
+                    remote=selected, path=default_path(selected, self.app_config.local_default_path)
+                )
             else:
                 logger.debug("  Selection cancelled or invalid")
 
