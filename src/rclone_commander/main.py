@@ -18,17 +18,14 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """
 import os
 import logging
-import threading
-import time
 import asyncio
-from typing import Optional, List, Dict, Set, Tuple
+from typing import Optional, List, NamedTuple, Set, Tuple
 
 from textual.app import App, ComposeResult
 from textual.coordinate import Coordinate
 from textual.containers import Horizontal, Vertical, Container, Grid, Center
 from textual.widgets import Header, Footer, Static, ListView, ListItem, Label, Button, DataTable, ProgressBar, Input
 from textual.binding import Binding
-from textual.reactive import reactive
 from textual.screen import ModalScreen
 from textual.worker import Worker, WorkerState
 from rich.text import Text
@@ -68,8 +65,6 @@ class FileListView(DataTable):
 
     BORDER_TITLE = "Files"
     MAX_ROW_REMOVALS = 200
-    current_path = reactive("")
-    remote_name = reactive("")
 
     BINDINGS = [
         Binding("enter", "select_cursor", "Open", show=False),
@@ -102,14 +97,12 @@ class FileListView(DataTable):
         self._rclone_path = rclone_path
         self._config_path = config_path
         self._extra_flags = extra_flags
-        self._needs_initial_load = True
         # What the table currently shows, so updates only touch rows that changed:
         # one (entry, selected) pair per row, with None as the entry for ".."
         self._shown_rows: List[Tuple[Optional[rclone_wrapper.FileEntry], bool]] = []
         self._shown_location: Optional[Tuple[str, str]] = None
         self.show_header = False
         self.cursor_type = "row"
-        self._last_dir_entered = ""  # Track last directory we entered
         # Add columns in __init__ so they're ready before mount
         # Name column takes most of the space, Size column gets fixed width on right
         self.add_column("Name", width=None)
@@ -117,17 +110,9 @@ class FileListView(DataTable):
 
     def on_mount(self) -> None:
         """Load initial directory listing when mounted."""
-        if self._needs_initial_load and self._rclone_path:
-            self._needs_initial_load = False
-            # Load data immediately in on_mount
-            entries = rclone_wrapper.list_directory(
-                self._rclone_path,
-                self._config_path,
-                self.remote_name,
-                self.current_path,
-                self._extra_flags
-            )
-            self.set_entries(entries)
+        self._update_title()
+        if self._rclone_path:
+            self.load()
 
     @property
     def row_offset(self) -> int:
@@ -148,36 +133,78 @@ class FileListView(DataTable):
                 logger.debug(f"FileListView.on_focus: Setting active_panel to RIGHT")
                 app.active_panel = app.right_panel
 
-    def watch_current_path(self, path: str) -> None:
-        """React to path changes."""
-        self.border_title = f"{self.remote_name}:{path}" if path else f"{self.remote_name}:/"
+    def _update_title(self, note: str = "") -> None:
+        """Show the location, and optionally a note, in the border."""
+        title = Text(f"{self.remote_name}:{self.current_path or '/'}")
+        if note:
+            title.append(f" ({note})", style="red")
+        self.border_title = title
 
-    def set_entries(self, entries: List[rclone_wrapper.FileEntry]) -> None:
+    def load(self, remote: Optional[str] = None, path: Optional[str] = None, focus_name: str = "") -> None:
+        """List a location in the background and then show it.
+
+        The current listing stays usable until the new one has arrived. A newer
+        load replaces one that is still running.
+
+        Args:
+            remote: Remote to list (default: the current one)
+            path: Path to list (default: the current one)
+            focus_name: Entry to put the cursor on
+        """
+        remote = self.remote_name if remote is None else remote
+        path = self.current_path if path is None else path
+        self.run_worker(self._load(remote, path, focus_name), group="listing", exclusive=True)
+
+    async def _load(self, remote: str, path: str, focus_name: str) -> None:
+        # Only mention loading when it is slow, so quick refreshes don't flash
+        slow_timer = self.set_timer(0.2, lambda: setattr(self, "border_subtitle", "loading…"))
+        try:
+            entries = await rclone_wrapper.list_directory(
+                self._rclone_path, self._config_path, remote, path, self._extra_flags
+            )
+        except rclone_wrapper.RcloneError as e:
+            logger.error(f"Listing {remote}:{path} failed: {e}")
+            if self._shown_location is None:
+                await self.show_listing(remote, path, [])
+            if (remote, path) == (self.remote_name, self.current_path):
+                self._update_title("error")
+            self.app.report_error(f"Cannot open {remote}:{path or '/'}", e)
+            return
+        finally:
+            slow_timer.stop()
+            if self.border_subtitle:
+                self.border_subtitle = ""
+        await self.show_listing(remote, path, entries, focus_name)
+
+    async def show_listing(self, remote: str, path: str, entries: List[rclone_wrapper.FileEntry], focus_name: str = "") -> None:
         """Show a directory listing.
 
         Refreshing the directory already on screen keeps the selection, cursor and
         scroll position, and repaints only the rows that changed.
         """
-        location = (self.remote_name, self.current_path)
+        location = (remote, path)
         same_location = location == self._shown_location
-        focus_name = self._last_dir_entered
-        self._last_dir_entered = ""
         old_row = self.cursor_row
         if same_location and not focus_name:
             index = old_row - self.row_offset
             if 0 <= index < len(self.entries):
                 focus_name = self.entries[index].name
 
+        # The path, entries and rows always change together, so that no operation
+        # can pair an entry with the wrong directory.
         # Directories first, then files. Indices into self.entries match the display.
+        self.remote_name = remote
+        self.current_path = path
         self.entries = sorted(entries, key=lambda e: (not e.is_dir, e.name.lower()))
         self._shown_location = location
         if same_location:
             self.selected_items &= {e.name for e in self.entries}
         else:
             self.selected_items.clear()
-        logger.debug(f"set_entries: {len(self.entries)} entries in {location}, same_location={same_location}")
+        logger.debug(f"show_listing: {len(self.entries)} entries in {location}, same_location={same_location}")
 
         with self.app.batch_update():
+            self._update_title()
             self._sync_rows(rebuild=not same_location)
 
             target_row = old_row if same_location else 0
@@ -188,6 +215,15 @@ class FileListView(DataTable):
             target_row = max(0, min(target_row, self.row_count - 1))
             if target_row != self.cursor_row:
                 self.move_cursor(row=target_row)
+
+            if not same_location and target_row >= self.size.height:
+                # The table can only scroll once it has measured its new rows. Hold
+                # the repaint until then, or the top of the list would flash first.
+                for _ in range(20):
+                    if self.virtual_size.height >= self.row_count:
+                        break
+                    await asyncio.sleep(0.005)
+                self.scroll_to(y=target_row - self.size.height // 2, animate=False, immediate=True)
 
     def _sync_rows(self, rebuild: bool = False) -> None:
         """Make the table match self.entries and self.selected_items.
@@ -296,21 +332,9 @@ class FileListView(DataTable):
         # Handle ".." (parent directory)
         # Only show ".." if not at root (root is "/" for local, "" for remotes)
         if self.row_offset and cursor_row == 0:
-            # Remember the directory name we're leaving
-            dir_parts = self.current_path.rstrip('/').split('/')
-            if dir_parts:
-                self._last_dir_entered = dir_parts[-1]
-                logger.debug(f"on_row_selected: Going up, will position on '{self._last_dir_entered}'")
-
-            self.current_path = navigate_up(self.current_path)
-            entries = rclone_wrapper.list_directory(
-                self._rclone_path,
-                self._config_path,
-                self.remote_name,
-                self.current_path,
-                self._extra_flags
-            )
-            self.set_entries(entries)
+            # Put the cursor on the directory we're leaving
+            leaving = self.current_path.rstrip('/').split('/')[-1]
+            self.load(path=navigate_up(self.current_path), focus_name=leaving)
             return
 
         # Navigate into directory
@@ -321,16 +345,7 @@ class FileListView(DataTable):
             entry = self.entries[actual_index]
             if entry.is_dir:
                 logger.debug(f"on_row_selected: Entering directory '{entry.name}'")
-                new_path = os.path.join(self.current_path, entry.name)
-                self.current_path = new_path
-                entries = rclone_wrapper.list_directory(
-                    self._rclone_path,
-                    self._config_path,
-                    self.remote_name,
-                    self.current_path,
-                    self._extra_flags
-                )
-                self.set_entries(entries)
+                self.load(path=os.path.join(self.current_path, entry.name))
 
     def toggle_selection(self) -> None:
         """Toggle selection of current item."""
@@ -377,6 +392,12 @@ class FileListView(DataTable):
         logger.debug("toggle_selection: END")
         logger.debug("=" * 60)
 
+    def clear_selection(self, remote: str, path: str) -> None:
+        """Deselect everything, if this location is still the one on screen."""
+        if (remote, path) == (self.remote_name, self.current_path):
+            self.selected_items.clear()
+            self._sync_rows()
+
     def get_selected_entries(self) -> List[rclone_wrapper.FileEntry]:
         """Get all selected entries, or current entry if none selected."""
         if self.selected_items:
@@ -395,22 +416,34 @@ class FileListView(DataTable):
         return []
 
 
+class Location(NamedTuple):
+    """The directory a file list was showing when an operation was started."""
+    file_list: FileListView
+    remote: str
+    path: str
+
+
 class FilePanel(Vertical):
     """A panel containing file list and path display."""
 
     def __init__(self, remote: str = "", rclone_path: str = "", config_path: str = "", extra_flags: str = "", local_default_path: str = "", *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.remote = remote
+        self._initial_remote = remote
         self.file_list: Optional[FileListView] = None
         self._rclone_path = rclone_path
         self._config_path = config_path
         self._extra_flags = extra_flags
         self._local_default_path = local_default_path
 
+    @property
+    def remote(self) -> str:
+        """The remote this panel is showing."""
+        return self.file_list.remote_name if self.file_list else self._initial_remote
+
     def compose(self) -> ComposeResult:
         """Compose the file panel."""
         self.file_list = FileListView(
-            remote=self.remote,
+            remote=self._initial_remote,
             rclone_path=self._rclone_path,
             config_path=self._config_path,
             extra_flags=self._extra_flags,
@@ -509,14 +542,14 @@ class FileProgressRow(Vertical):
     def __init__(self) -> None:
         super().__init__(classes="file-progress-item")
         self.filename: Optional[str] = None
-        self._name = Static(classes="file-progress-name")
-        self._bar = ProgressBar(total=100, show_eta=False, classes="file-progress-bar")
-        self._stats = Static(classes="file-progress-stats")
+        self._name_label = Static(classes="file-progress-name")
+        self._progress_bar = ProgressBar(total=100, show_eta=False, classes="file-progress-bar")
+        self._stats_label = Static(classes="file-progress-stats")
 
     def compose(self) -> ComposeResult:
-        yield self._name
-        yield self._bar
-        yield self._stats
+        yield self._name_label
+        yield self._progress_bar
+        yield self._stats_label
 
     def show_file(self, file_prog: Optional[progress_parser.FileProgress], show_bar: bool = True) -> None:
         """Show a file's progress, or hide the row if there is no file."""
@@ -533,10 +566,10 @@ class FileProgressRow(Vertical):
             stats.append(f"Speed: {file_prog.speed}")
         if file_prog.eta:
             stats.append(f"ETA: {file_prog.eta}")
-        set_static_text(self._name, Text(file_prog.filename, style="cyan"))
-        set_static_text(self._stats, Text(" | ".join(stats)))
-        self._bar.display = show_bar
-        self._bar.update(progress=file_prog.percentage)
+        set_static_text(self._name_label, Text(file_prog.filename, style="cyan"))
+        set_static_text(self._stats_label, Text(" | ".join(stats)))
+        self._progress_bar.display = show_bar
+        self._progress_bar.update(progress=file_prog.percentage)
 
 
 class ProgressModal(ModalScreen):
@@ -649,9 +682,7 @@ class ProgressModal(ModalScreen):
         self.current_file_num = 0
         self.current_filename = ""
         self.process = None  # Will be set by the operation
-        self.stop_event = None  # Will be set by the operation
         self.cancelled = False
-        self.current_dst_path = None  # Track destination for cleanup
         self._file_rows: List[FileProgressRow] = []
 
     def compose(self) -> ComposeResult:
@@ -761,13 +792,9 @@ class ProgressModal(ModalScreen):
             except Exception as e:
                 logger.error(f"ProgressModal: Failed to kill process: {e}")
 
-        # Signal the monitor thread to stop
-        if self.stop_event:
-            self.stop_event.set()
-
         # Update UI
         self.query_one("#progress-title", Static).update(f"{self.operation} - CANCELLED")
-        self.update_status_text("Operation cancelled by user")
+        self.update_status_text("Cancelled by user, stopping...")
 
     def update_status_text(self, message: str) -> None:
         """Update a status message in the modal."""
@@ -1134,53 +1161,16 @@ class MakeDirectoryModal(ModalScreen[str]):
         self.dismiss(None)
 
 
-def monitor_progress_log(app: App, log_path: str, progress_modal: ProgressModal, file_num: int, stop_event: threading.Event) -> None:
-    """Monitor rclone log file and update progress modal in background thread.
-
-    Args:
-        app: The Textual app instance (for call_from_thread)
-        log_path: Path to the rclone log file
-        progress_modal: The ProgressModal to update
-        file_num: Current file number (1-indexed)
-        stop_event: Threading event to signal when to stop monitoring
-    """
+async def monitor_progress_log(log_path: str, progress_modal: ProgressModal, file_num: int) -> None:
+    """Update the progress modal from an rclone log file until cancelled."""
     last_position = 0
-    wait_count = 0
-    max_wait = 10  # Wait up to 10 seconds for log file to appear
-
-    logger.debug(f"monitor_progress_log: Starting monitor for {log_path}")
-
-    while not stop_event.is_set():
-        try:
-            # Read new content from log file
-            new_content, last_position = progress_parser.tail_log_file(log_path, last_position)
-
-            if new_content:
-                # Reset wait counter if we got data
-                wait_count = 0
-
-                # Parse the progress data
-                progress_data = progress_parser.parse_log_content(new_content)
-
-                if progress_data:
-                    # Update the modal from the main thread
-                    app.call_from_thread(progress_modal.update_from_progress_data, progress_data, file_num)
-            else:
-                # No new content - check if we should keep waiting
-                wait_count += 1
-                if wait_count > max_wait and last_position == 0:
-                    # Log file hasn't appeared yet after max_wait seconds
-                    logger.warning(f"monitor_progress_log: Log file {log_path} not found after {max_wait}s")
-                    break
-
-            # Sleep briefly before next check
-            time.sleep(0.5)
-
-        except Exception as e:
-            logger.error(f"monitor_progress_log: Error reading log: {e}")
-            time.sleep(1)  # Wait longer on error
-
-    logger.debug(f"monitor_progress_log: Stopped monitor for {log_path}")
+    while True:
+        new_content, last_position = progress_parser.tail_log_file(log_path, last_position)
+        if new_content and not progress_modal.cancelled:
+            progress_data = progress_parser.parse_log_content(new_content)
+            if progress_data:
+                progress_modal.update_from_progress_data(progress_data, file_num)
+        await asyncio.sleep(0.5)
 
 
 class RcloneCommander(App):
@@ -1362,10 +1352,10 @@ class RcloneCommander(App):
                             # Refresh any panels using "local" remote
                             if self.left_panel and self.left_panel.remote.lower() == "local":
                                 logger.debug("Refreshing left panel after [local] remote added")
-                                refresh_panel(self.left_panel, self.rclone_path, self.config_path, self.app_config.extra_rclone_flags)
+                                self.left_panel.file_list.load()
                             if self.right_panel and self.right_panel.remote.lower() == "local":
                                 logger.debug("Refreshing right panel after [local] remote added")
-                                refresh_panel(self.right_panel, self.rclone_path, self.config_path, self.app_config.extra_rclone_flags)
+                                self.right_panel.file_list.load()
                         else:
                             logger.warning("Failed to add [local] remote")
                             self.notify("Failed to add local remote. You may need to add it manually.", severity="warning")
@@ -1449,32 +1439,21 @@ class RcloneCommander(App):
         logger.debug(f"    left: {self.left_panel.remote}:{self.left_panel.file_list.current_path}")
         logger.debug(f"    right: {self.right_panel.remote}:{self.right_panel.file_list.current_path}")
 
-        # Swap remote names
-        temp_remote = self.left_panel.remote
-        self.left_panel.remote = self.right_panel.remote
-        self.right_panel.remote = temp_remote
+        self.run_worker(self._swap_panels(self.left_panel.file_list, self.right_panel.file_list), group="swap", exclusive=True)
 
-        # Swap file list remotes
-        temp_remote_name = self.left_panel.file_list.remote_name
-        self.left_panel.file_list.remote_name = self.right_panel.file_list.remote_name
-        self.right_panel.file_list.remote_name = temp_remote_name
-
-        # Swap current paths
-        temp_path = self.left_panel.file_list.current_path
-        self.left_panel.file_list.current_path = self.right_panel.file_list.current_path
-        self.right_panel.file_list.current_path = temp_path
-
-        logger.debug(f"  After swap:")
-        logger.debug(f"    left: {self.left_panel.remote}:{self.left_panel.file_list.current_path}")
-        logger.debug(f"    right: {self.right_panel.remote}:{self.right_panel.file_list.current_path}")
-
-        # Refresh both panels
-        refresh_panel(self.left_panel, self.rclone_path, self.config_path, self.app_config.extra_rclone_flags)
-        refresh_panel(self.right_panel, self.rclone_path, self.config_path, self.app_config.extra_rclone_flags)
-
-        self.update_status("Panels swapped")
         logger.debug("action_swap_panels: END")
         logger.debug("=" * 60)
+
+    async def _swap_panels(self, left: FileListView, right: FileListView) -> None:
+        """Exchange the two listings, then check both for changes."""
+        for file_list in (left, right):
+            self.workers.cancel_group(file_list, "listing")
+        left_state = (left.remote_name, left.current_path, left.entries)
+        right_state = (right.remote_name, right.current_path, right.entries)
+        await left.show_listing(*right_state)
+        await right.show_listing(*left_state)
+        left.load()
+        right.load()
 
     def action_copy(self) -> None:
         """Copy selected files/directories."""
@@ -1505,6 +1484,9 @@ class RcloneCommander(App):
             return
 
         entries = src_panel.file_list.get_selected_entries()
+        # Fix both locations now: a listing that is still loading may change them later
+        src = Location(src_panel.file_list, src_panel.file_list.remote_name, src_panel.file_list.current_path)
+        dst = Location(dst_panel.file_list, dst_panel.file_list.remote_name, dst_panel.file_list.current_path)
         logger.debug(f"action_copy: {len(entries)} entries from ACTIVE panel")
 
         if not entries:
@@ -1521,10 +1503,9 @@ class RcloneCommander(App):
             async def handle_confirmation(confirmed: Optional[bool]) -> None:
                 if not confirmed:
                     logger.debug("action_copy: User cancelled")
-                    self.update_status("Copy cancelled")
                     return
                 # Run the copy operation as a worker
-                self.run_worker(self._do_copy_operation_async(src_panel, dst_panel, entries), exclusive=True)
+                self.run_worker(self._transfer("copy", src, dst, entries), group="operation", exclusive=True)
 
             self.push_screen(
                 ConfirmationModal("Copy", num_files, num_dirs, total_size),
@@ -1532,231 +1513,119 @@ class RcloneCommander(App):
             )
         else:
             # Run the copy operation as a worker
-            self.run_worker(self._do_copy_operation_async(src_panel, dst_panel, entries), exclusive=True)
+            self.run_worker(self._transfer("copy", src, dst, entries), group="operation", exclusive=True)
 
         logger.debug("action_copy: END")
         logger.debug("=" * 60)
 
-    def _find_partial_files_recursive(self, remote: str, dir_path: str) -> List[tuple[str, str]]:
-        """Recursively find all .partial files in a directory.
+    async def _find_partial_files(self, remote: str, dir_path: str, filename: str = "") -> List[str]:
+        """Find the .partial files rclone leaves behind, named filename.RANDOM.partial.
+
+        With a filename, only looks for that file's partials directly in dir_path.
+        Otherwise finds all of them in dir_path and below.
 
         Returns:
-            List of tuples (file_path, full_rclone_path) for each partial file found
+            Full rclone paths of the files found
         """
         partial_files = []
-
         try:
-            entries = rclone_wrapper.list_directory(
-                self.rclone_path,
-                self.config_path,
-                remote,
-                dir_path,
-                self.app_config.extra_rclone_flags
+            entries = await rclone_wrapper.list_directory(
+                self.rclone_path, self.config_path, remote, dir_path, self.app_config.extra_rclone_flags
             )
+        except rclone_wrapper.RcloneError as e:
+            logger.error(f"_find_partial_files: Error scanning {remote}:{dir_path}: {e}")
+            return partial_files
 
-            for entry in entries:
-                if entry.is_dir:
-                    # Recursively search subdirectories
-                    subdir_path = os.path.join(dir_path, entry.name) if dir_path else entry.name
-                    partial_files.extend(self._find_partial_files_recursive(remote, subdir_path))
-                elif entry.name.endswith(".partial"):
-                    # Found a partial file
-                    file_path = os.path.join(dir_path, entry.name) if dir_path else entry.name
-                    full_path = f"{remote}:{file_path}"
-                    partial_files.append((entry.name, full_path))
-                    logger.debug(f"_find_partial_files_recursive: Found {full_path}")
-        except Exception as e:
-            logger.error(f"_find_partial_files_recursive: Error scanning {remote}:{dir_path}: {e}")
-
+        prefix = f"{filename}." if filename else ""
+        for entry in entries:
+            if entry.is_dir:
+                if not filename:
+                    partial_files.extend(await self._find_partial_files(remote, os.path.join(dir_path, entry.name)))
+            elif entry.name.startswith(prefix) and entry.name.endswith(".partial"):
+                partial_files.append(build_path(remote, dir_path, entry.name))
         return partial_files
 
-    async def _cleanup_partial_file(self, file_path: Optional[str], filename: str, is_directory: bool = False) -> None:
-        """Ask user if they want to delete the partial file after cancellation.
-
-        Rclone creates partial files with pattern: filename.ext.RANDOM.partial
-        Example: IMG_9366.mp4.4f20d3fc.partial
-
-        For directory copies, recursively searches for all .partial files in the destination directory.
-        """
-        if not file_path:
-            return
-
-        logger.debug(f"_cleanup_partial_file: Looking for partial files (is_directory={is_directory})")
-
-        # Parse the file_path to get remote and directory
-        # Format: "remote:path/to/file" or "remote:"
-        parts = file_path.split(':', 1)
-        if len(parts) != 2:
-            logger.error(f"_cleanup_partial_file: Invalid path format: {file_path}")
-            return
-
-        remote = parts[0]
-        full_path = parts[1]
-
-        partial_files = []
-
-        if is_directory:
-            # For directory copies, recursively find all .partial files in the destination directory
-            logger.debug(f"_cleanup_partial_file: Searching recursively in {remote}:{full_path}")
-            partial_files = self._find_partial_files_recursive(remote, full_path)
+    async def _cleanup_partial_files(self, dst: Location, entry: rclone_wrapper.FileEntry) -> None:
+        """After a cancelled transfer, offer to delete what it left half-written."""
+        if entry.is_dir:
+            partial_files = await self._find_partial_files(dst.remote, os.path.join(dst.path, entry.name))
         else:
-            # For file copies, look for partial files in the same directory
-            dir_path = os.path.dirname(full_path) if full_path else ""
-
-            entries = rclone_wrapper.list_directory(
-                self.rclone_path,
-                self.config_path,
-                remote,
-                dir_path,
-                self.app_config.extra_rclone_flags
-            )
-
-            # Find partial files matching pattern: filename.*.partial
-            for entry in entries:
-                if entry.name.startswith(filename + ".") and entry.name.endswith(".partial"):
-                    file_path_full = f"{remote}:{os.path.join(dir_path, entry.name)}" if dir_path else f"{remote}:{entry.name}"
-                    partial_files.append((entry.name, file_path_full))
-                    logger.debug(f"_cleanup_partial_file: Found partial file: {entry.name}")
-
+            partial_files = await self._find_partial_files(dst.remote, dst.path, entry.name)
         if not partial_files:
-            logger.debug(f"_cleanup_partial_file: No partial files found")
             return
 
-        # Create a simple confirmation modal
-        async def handle_cleanup(confirmed: Optional[bool]) -> None:
-            if confirmed:
-                deleted_count = 0
-                for filename, partial_path in partial_files:
-                    logger.debug(f"_cleanup_partial_file: Deleting {partial_path}")
-                    success = rclone_wrapper.delete_file(
-                        self.rclone_path,
-                        self.config_path,
-                        partial_path,
-                        is_dir=False,
-                        extra_flags=self.app_config.extra_rclone_flags
-                    )
-                    if success:
-                        deleted_count += 1
+        if not await self.push_screen_wait(ConfirmationModal("Delete Partial File", len(partial_files), 0, 0)):
+            return
+        for path in partial_files:
+            try:
+                await rclone_wrapper.delete_file(
+                    self.rclone_path, self.config_path, path, extra_flags=self.app_config.extra_rclone_flags
+                )
+            except rclone_wrapper.RcloneError as e:
+                self.report_error(f"Failed to delete {path}", e)
 
-                if deleted_count > 0:
-                    self.update_status(f"Deleted {deleted_count} partial file(s)")
-                else:
-                    self.update_status(f"Failed to delete partial files")
-            else:
-                logger.debug("_cleanup_partial_file: User chose to keep partial file(s)")
+    async def _transfer(self, operation: str, src: Location, dst: Location, entries: List[rclone_wrapper.FileEntry]) -> None:
+        """Copy or move entries, showing progress.
 
-        # Show confirmation dialog
-        self.push_screen(
-            ConfirmationModal("Delete Partial File", len(partial_files), 0, 0),
-            handle_cleanup
-        )
-
-    async def _do_copy_operation_async(self, src_panel: FilePanel, dst_panel: FilePanel, entries: List[rclone_wrapper.FileEntry]) -> None:
-        """Perform the actual copy operation with real-time progress (async version)."""
-        # Show progress modal
-        progress_modal = ProgressModal("Copying Files", len(entries))
+        Args:
+            operation: "copy" or "move"
+        """
+        progress_modal = ProgressModal("Copying Files" if operation == "copy" else "Moving Files", len(entries))
         await self.push_screen(progress_modal)  # Its widgets must exist before we update them
 
-        # Cleanup old logs first
-        rclone_wrapper.cleanup_old_logs("logs", self.app_config.progress_log_retention)
-
+        entry = entries[0]
+        error = None
         try:
+            rclone_wrapper.cleanup_old_logs("logs", self.app_config.progress_log_retention)
             for i, entry in enumerate(entries, 1):
-                # Update basic progress
                 progress_modal.update_progress(entry.name, i)
-
-                src_path = build_path(src_panel.remote, src_panel.file_list.current_path, entry.name)
-                # For directories, include the dir name in destination so it creates the dir
-                # For files, just use the destination directory
-                if entry.is_dir:
-                    dst_path = build_path(dst_panel.remote, dst_panel.file_list.current_path, entry.name)
-                else:
-                    dst_path = build_path(dst_panel.remote, dst_panel.file_list.current_path, "")
-
-                # Track destination for potential cleanup (both files and directories)
-                partial_file_path = build_path(dst_panel.remote, dst_panel.file_list.current_path, entry.name)
-                progress_modal.current_dst_path = partial_file_path
-
-                logger.debug(f"_do_copy_operation: Copying '{entry.name}' ({i}/{len(entries)}) (is_dir={entry.is_dir})")
-                logger.debug(f"  src_path: {src_path}")
-                logger.debug(f"  dst_path: {dst_path}")
-
-                # Start rclone with progress logging
-                process, log_path = rclone_wrapper.run_rclone_with_progress(
-                    self.rclone_path,
-                    self.config_path,
-                    ['copy', src_path, dst_path],
-                    self.app_config.extra_rclone_flags,
-                    self.app_config.progress_stats_interval
-                )
-
-                # Set process handle on modal so cancel button can kill it
-                progress_modal.process = process
-
-                # Start background log monitor
-                stop_event = threading.Event()
-                progress_modal.stop_event = stop_event
-                monitor_thread = threading.Thread(
-                    target=monitor_progress_log,
-                    args=(self, log_path, progress_modal, i, stop_event),
-                    daemon=True
-                )
-                monitor_thread.start()
-
-                # Poll the process asynchronously - this allows the UI to remain responsive
-                return_code = None
-                while return_code is None:
-                    # Check if user cancelled
-                    if progress_modal.cancelled:
-                        logger.debug("_do_copy_operation: Operation cancelled by user")
-                        stop_event.set()
-                        monitor_thread.join(timeout=2)
-                        self.pop_screen()
-
-                        # Ask user about cleaning up partial files (works for both files and directories)
-                        await self._cleanup_partial_file(progress_modal.current_dst_path, entry.name, entry.is_dir)
-
-                        # Refresh destination panel to show any files that were copied before cancellation
-                        refresh_panel(dst_panel, self.rclone_path, self.config_path, self.app_config.extra_rclone_flags)
-
-                        self.update_status("Copy cancelled")
-                        return
-
-                    return_code = process.poll()
-                    if return_code is None:
-                        # Still running - sleep briefly using asyncio
-                        await asyncio.sleep(0.1)
-
-                # Stop the monitor
-                stop_event.set()
-                monitor_thread.join(timeout=2)
-
-                logger.debug(f"  result: {'SUCCESS' if return_code == 0 else 'FAILED'} (code={return_code})")
-
-                if return_code != 0:
-                    self.pop_screen()  # Dismiss progress modal
-                    # Refresh destination panel to show any files that were copied before failure
-                    refresh_panel(dst_panel, self.rclone_path, self.config_path, self.app_config.extra_rclone_flags)
-                    self.update_status(f"Failed to copy {entry.name}")
-                    logger.debug("_do_copy_operation: Aborting due to failure")
-                    return
-
-            # Success - dismiss modal
+                error = await self._transfer_entry(operation, src, dst, entry, i, progress_modal)
+                if error or progress_modal.cancelled:
+                    break  # Leaves entry on the one that was interrupted
+        finally:
             self.pop_screen()
-            self.update_status(f"Copied {len(entries)} item(s)")
-            logger.debug(f"_do_copy_operation: Successfully copied {len(entries)} item(s)")
-            refresh_panel(dst_panel, self.rclone_path, self.config_path, self.app_config.extra_rclone_flags)
 
-            # Clear selections in source panel after successful copy
-            if src_panel.file_list:
-                src_panel.file_list.selected_items.clear()
-                src_panel.file_list._sync_rows()
-                logger.debug("_do_copy_operation: Cleared selections in source panel")
-        except Exception as e:
-            # Ensure modal is dismissed on error
-            self.pop_screen()
-            logger.error(f"_do_copy_operation: Exception: {e}")
-            raise
+        if progress_modal.cancelled:
+            await self._cleanup_partial_files(dst, entry)
+        elif error:
+            self.report_error(f"Failed to {operation} {entry.name}", error)
+        else:
+            self.notify(f"{'Copied' if operation == 'copy' else 'Moved'} {len(entries)} item(s)")
+            src.file_list.clear_selection(src.remote, src.path)
+
+        # Even a failed or cancelled operation may have changed something
+        dst.file_list.load()
+        if operation == "move":
+            src.file_list.load()
+
+    async def _transfer_entry(self, operation: str, src: Location, dst: Location, entry: rclone_wrapper.FileEntry,
+                              file_num: int, progress_modal: ProgressModal) -> Optional[str]:
+        """Copy or move one entry. Returns rclone's error if it failed."""
+        # A directory needs its own name in the destination, a file goes into the directory
+        dst_path = build_path(dst.remote, dst.path, entry.name if entry.is_dir else "")
+        try:
+            process, log_path = rclone_wrapper.run_rclone_with_progress(
+                self.rclone_path,
+                self.config_path,
+                [operation, build_path(src.remote, src.path, entry.name), dst_path],
+                self.app_config.extra_rclone_flags,
+                self.app_config.progress_stats_interval
+            )
+        except OSError as e:
+            return str(e)
+
+        progress_modal.process = process  # Lets the cancel button kill it
+        monitor = asyncio.create_task(monitor_progress_log(log_path, progress_modal, file_num))
+        try:
+            while process.poll() is None:
+                await asyncio.sleep(0.1)
+        finally:
+            monitor.cancel()
+
+        logger.debug(f"_transfer_entry: {operation} '{entry.name}' returned {process.returncode}")
+        if process.returncode == 0 or progress_modal.cancelled:
+            return None
+        return rclone_wrapper.transfer_error(process, log_path)
 
     def action_move(self) -> None:
         """Move selected files/directories."""
@@ -1779,6 +1648,9 @@ class RcloneCommander(App):
             return
 
         entries = src_panel.file_list.get_selected_entries()
+        # Fix both locations now: a listing that is still loading may change them later
+        src = Location(src_panel.file_list, src_panel.file_list.remote_name, src_panel.file_list.current_path)
+        dst = Location(dst_panel.file_list, dst_panel.file_list.remote_name, dst_panel.file_list.current_path)
         logger.debug(f"action_move: {len(entries)} entries selected")
 
         if not entries:
@@ -1795,10 +1667,9 @@ class RcloneCommander(App):
             async def handle_confirmation(confirmed: Optional[bool]) -> None:
                 if not confirmed:
                     logger.debug("action_move: User cancelled")
-                    self.update_status("Move cancelled")
                     return
                 # Run the move operation as a worker
-                self.run_worker(self._do_move_operation_async(src_panel, dst_panel, entries), exclusive=True)
+                self.run_worker(self._transfer("move", src, dst, entries), group="operation", exclusive=True)
 
             self.push_screen(
                 ConfirmationModal("Move", num_files, num_dirs, total_size),
@@ -1806,120 +1677,10 @@ class RcloneCommander(App):
             )
         else:
             # Run the move operation as a worker
-            self.run_worker(self._do_move_operation_async(src_panel, dst_panel, entries), exclusive=True)
+            self.run_worker(self._transfer("move", src, dst, entries), group="operation", exclusive=True)
 
         logger.debug("action_move: END")
         logger.debug("=" * 60)
-
-    async def _do_move_operation_async(self, src_panel: FilePanel, dst_panel: FilePanel, entries: List[rclone_wrapper.FileEntry]) -> None:
-        """Perform the actual move operation with real-time progress (async version)."""
-        # Show progress modal
-        progress_modal = ProgressModal("Moving Files", len(entries))
-        await self.push_screen(progress_modal)  # Its widgets must exist before we update them
-
-        # Cleanup old logs first
-        rclone_wrapper.cleanup_old_logs("logs", self.app_config.progress_log_retention)
-
-        try:
-            for i, entry in enumerate(entries, 1):
-                # Update basic progress
-                progress_modal.update_progress(entry.name, i)
-
-                src_path = build_path(src_panel.remote, src_panel.file_list.current_path, entry.name)
-                # For directories, include the dir name in destination so it creates the dir
-                # For files, just use the destination directory
-                if entry.is_dir:
-                    dst_path = build_path(dst_panel.remote, dst_panel.file_list.current_path, entry.name)
-                else:
-                    dst_path = build_path(dst_panel.remote, dst_panel.file_list.current_path, "")
-
-                # Track destination for potential cleanup (both files and directories)
-                partial_file_path = build_path(dst_panel.remote, dst_panel.file_list.current_path, entry.name)
-                progress_modal.current_dst_path = partial_file_path
-
-                logger.debug(f"_do_move_operation: Moving '{entry.name}' ({i}/{len(entries)}) (is_dir={entry.is_dir})")
-                logger.debug(f"  src_path: {src_path}")
-                logger.debug(f"  dst_path: {dst_path}")
-
-                # Start rclone with progress logging
-                process, log_path = rclone_wrapper.run_rclone_with_progress(
-                    self.rclone_path,
-                    self.config_path,
-                    ['move', src_path, dst_path],
-                    self.app_config.extra_rclone_flags,
-                    self.app_config.progress_stats_interval
-                )
-
-                # Set process handle on modal so cancel button can kill it
-                progress_modal.process = process
-
-                # Start background log monitor
-                stop_event = threading.Event()
-                progress_modal.stop_event = stop_event
-                monitor_thread = threading.Thread(
-                    target=monitor_progress_log,
-                    args=(self, log_path, progress_modal, i, stop_event),
-                    daemon=True
-                )
-                monitor_thread.start()
-
-                # Poll the process asynchronously - this allows the UI to remain responsive
-                return_code = None
-                while return_code is None:
-                    # Check if user cancelled
-                    if progress_modal.cancelled:
-                        logger.debug("_do_move_operation: Operation cancelled by user")
-                        stop_event.set()
-                        monitor_thread.join(timeout=2)
-                        self.pop_screen()
-
-                        # Ask user about cleaning up partial files (works for both files and directories)
-                        await self._cleanup_partial_file(progress_modal.current_dst_path, entry.name, entry.is_dir)
-
-                        # Refresh both panels to show any files that were moved before cancellation
-                        refresh_panel(src_panel, self.rclone_path, self.config_path, self.app_config.extra_rclone_flags)
-                        refresh_panel(dst_panel, self.rclone_path, self.config_path, self.app_config.extra_rclone_flags)
-
-                        self.update_status("Move cancelled")
-                        return
-
-                    return_code = process.poll()
-                    if return_code is None:
-                        # Still running - sleep briefly using asyncio
-                        await asyncio.sleep(0.1)
-
-                # Stop the monitor
-                stop_event.set()
-                monitor_thread.join(timeout=2)
-
-                logger.debug(f"  result: {'SUCCESS' if return_code == 0 else 'FAILED'} (code={return_code})")
-
-                if return_code != 0:
-                    self.pop_screen()  # Dismiss progress modal
-                    # Refresh both panels to show any files that were moved before failure
-                    refresh_panel(src_panel, self.rclone_path, self.config_path, self.app_config.extra_rclone_flags)
-                    refresh_panel(dst_panel, self.rclone_path, self.config_path, self.app_config.extra_rclone_flags)
-                    self.update_status(f"Failed to move {entry.name}")
-                    logger.debug("_do_move_operation: Aborting due to failure")
-                    return
-
-            # Success - dismiss modal
-            self.pop_screen()
-            self.update_status(f"Moved {len(entries)} item(s)")
-            logger.debug(f"_do_move_operation: Successfully moved {len(entries)} item(s)")
-            refresh_panel(src_panel, self.rclone_path, self.config_path, self.app_config.extra_rclone_flags)
-            refresh_panel(dst_panel, self.rclone_path, self.config_path, self.app_config.extra_rclone_flags)
-
-            # Clear selections in source panel after successful move
-            if src_panel.file_list:
-                src_panel.file_list.selected_items.clear()
-                src_panel.file_list._sync_rows()
-                logger.debug("_do_move_operation: Cleared selections in source panel")
-        except Exception as e:
-            # Ensure modal is dismissed on error
-            self.pop_screen()
-            logger.error(f"_do_move_operation: Exception: {e}")
-            raise
 
     def action_delete(self) -> None:
         """Delete selected files/directories."""
@@ -1941,6 +1702,8 @@ class RcloneCommander(App):
         logger.debug(f"action_delete: Total entries in active panel: {len(file_list.entries)}")
 
         entries = file_list.get_selected_entries()
+        # Fix the location now: a listing that is still loading may change it later
+        location = Location(file_list, file_list.remote_name, file_list.current_path)
         logger.debug(f"action_delete: {len(entries)} entries returned by get_selected_entries()")
         if entries:
             logger.debug(f"action_delete: Entry names: {[e.name for e in entries]}")
@@ -1959,62 +1722,46 @@ class RcloneCommander(App):
             async def handle_confirmation(confirmed: Optional[bool]) -> None:
                 if not confirmed:
                     logger.debug("action_delete: User cancelled")
-                    self.update_status("Delete cancelled")
                     return
-                self.run_worker(self._do_delete_operation(entries), exclusive=True)
+                self.run_worker(self._delete(location, entries), group="operation", exclusive=True)
 
             self.push_screen(
                 ConfirmationModal("Delete", num_files, num_dirs, total_size),
                 handle_confirmation
             )
         else:
-            self.run_worker(self._do_delete_operation(entries), exclusive=True)
+            self.run_worker(self._delete(location, entries), group="operation", exclusive=True)
 
         logger.debug("action_delete: END")
         logger.debug("=" * 60)
 
-    async def _do_delete_operation(self, entries: List[rclone_wrapper.FileEntry]) -> None:
-        """Perform the actual delete operation."""
-        # Show progress modal
+    async def _delete(self, location: Location, entries: List[rclone_wrapper.FileEntry]) -> None:
+        """Delete entries, showing progress. Cancelling stops after the current one."""
         progress_modal = ProgressModal("Deleting Files", len(entries))
         await self.push_screen(progress_modal)
 
+        deleted = 0
         try:
             for i, entry in enumerate(entries, 1):
-                # Update progress display
+                if progress_modal.cancelled:
+                    break
                 progress_modal.update_progress(entry.name, i)
-
-                file_path = build_path(
-                    self.active_panel.remote,
-                    self.active_panel.file_list.current_path,
-                    entry.name
+                await rclone_wrapper.delete_file(
+                    self.rclone_path,
+                    self.config_path,
+                    build_path(location.remote, location.path, entry.name),
+                    entry.is_dir,
+                    self.app_config.extra_rclone_flags
                 )
-
-                logger.debug(f"_do_delete_operation: Deleting '{entry.name}' ({i}/{len(entries)}) (is_dir={entry.is_dir})")
-                logger.debug(f"  file_path: {file_path}")
-
-                success = rclone_wrapper.delete_file(self.rclone_path, self.config_path, file_path, entry.is_dir, self.app_config.extra_rclone_flags)
-
-                logger.debug(f"  result: {'SUCCESS' if success else 'FAILED'}")
-
-                if not success:
-                    self.pop_screen()  # Dismiss progress modal
-                    self.update_status(f"Failed to delete {entry.name}")
-                    logger.debug("_do_delete_operation: Aborting due to failure")
-                    return
-
-            # Success - dismiss modal
+                deleted += 1
+        except rclone_wrapper.RcloneError as e:
+            self.report_error(f"Failed to delete {entry.name}", e)
+        finally:
             self.pop_screen()
-            self.update_status(f"Deleted {len(entries)} item(s)")
-            logger.debug(f"_do_delete_operation: Successfully deleted {len(entries)} item(s)")
-        except Exception as e:
-            # Ensure modal is dismissed on error
-            self.pop_screen()
-            logger.error(f"_do_delete_operation: Exception: {e}")
-            raise
 
-        # Refresh panel
-        refresh_panel(self.active_panel, self.rclone_path, self.config_path, self.app_config.extra_rclone_flags)
+        if deleted:
+            self.notify(f"Deleted {deleted} item(s)")
+        location.file_list.load()
 
     def action_make_directory(self) -> None:
         """Create a new directory in the active panel."""
@@ -2026,6 +1773,9 @@ class RcloneCommander(App):
             logger.debug("action_make_directory: No active panel")
             return
 
+        file_list = self.active_panel.file_list
+        location = Location(file_list, file_list.remote_name, file_list.current_path)
+
         async def handle_mkdir(dirname: Optional[str]) -> None:
             """Handle the directory name input."""
             if not dirname:
@@ -2034,41 +1784,25 @@ class RcloneCommander(App):
 
             logger.debug(f"action_make_directory: Creating directory '{dirname}'")
 
-            # Build the full path for the new directory
-            dir_path = build_path(
-                self.active_panel.remote,
-                self.active_panel.file_list.current_path,
-                dirname
-            )
-
-            logger.debug(f"action_make_directory: Path: {dir_path}")
-
-            success = rclone_wrapper.make_directory(self.rclone_path, self.config_path, dir_path, self.app_config.extra_rclone_flags)
-
-            if success:
-                self.update_status(f"Created directory: {dirname}")
-                logger.debug("action_make_directory: SUCCESS")
-
-                # Refresh panel to show the new directory
-                refresh_panel(self.active_panel, self.rclone_path, self.config_path, self.app_config.extra_rclone_flags)
-
-                # Position cursor on the newly created directory
-                file_list = self.active_panel.file_list
-                offset = file_list.row_offset
-
-                # Find the new directory in the entries
-                for i, entry in enumerate(file_list.entries):
-                    if entry.name == dirname and entry.is_dir:
-                        target_row = i + offset
-                        file_list.move_cursor(row=target_row)
-                        logger.debug(f"action_make_directory: Cursor positioned on '{dirname}' at row {target_row}")
-                        break
-            else:
-                self.update_status(f"Failed to create directory: {dirname}")
-                logger.debug("action_make_directory: FAILED")
+            self.run_worker(self._make_directory(location, dirname), group="mkdir")
 
         # Show the input dialog
         self.push_screen(MakeDirectoryModal(), handle_mkdir)
+
+    async def _make_directory(self, location: Location, dirname: str) -> None:
+        """Create a directory and put the cursor on it."""
+        try:
+            await rclone_wrapper.make_directory(
+                self.rclone_path,
+                self.config_path,
+                build_path(location.remote, location.path, dirname),
+                self.app_config.extra_rclone_flags
+            )
+        except rclone_wrapper.RcloneError as e:
+            self.report_error(f"Failed to create directory {dirname}", e)
+            return
+        # For "a/b", the new entry in this directory is "a"
+        location.file_list.load(focus_name=dirname.strip("/").split("/")[0])
 
     def action_select_remote(self) -> None:
         """Show remote selection dialog."""
@@ -2087,11 +1821,7 @@ class RcloneCommander(App):
 
             if selected and self.active_panel and self.active_panel.file_list:
                 logger.debug(f"  Switching from '{self.active_panel.remote}' to '{selected}'")
-                self.active_panel.remote = selected
-                self.active_panel.file_list.remote_name = selected
-                self.active_panel.file_list.current_path = ""
-                refresh_panel(self.active_panel, self.rclone_path, self.config_path, self.app_config.extra_rclone_flags)
-                self.update_status(f"Switched to remote: {selected}")
+                self.active_panel.file_list.load(remote=selected, path="")
             else:
                 logger.debug("  Selection cancelled or invalid")
 
@@ -2113,9 +1843,7 @@ class RcloneCommander(App):
             return
 
         logger.debug(f"action_refresh_panel: Refreshing {self.active_panel.remote}")
-        refresh_panel(self.active_panel, self.rclone_path, self.config_path, self.app_config.extra_rclone_flags)
-        self.update_status("Panel refreshed")
-
+        self.active_panel.file_list.load()
         logger.debug("action_refresh_panel: END")
         logger.debug("=" * 60)
 
@@ -2147,11 +1875,10 @@ class RcloneCommander(App):
                     target_row = i + offset
                     file_list.move_cursor(row=target_row)
                     logger.debug(f"action_quick_search: Found '{entry.name}' at row {target_row}")
-                    self.update_status(f"Found: {entry.name}")
                     return
 
             # If no match found
-            self.update_status(f"Not found: {search_term}")
+            self.notify(f"Not found: {search_term}", markup=False)
             logger.debug("action_quick_search: No match found")
 
         self.push_screen(QuickSearchModal(), handle_search)
@@ -2172,70 +1899,44 @@ class RcloneCommander(App):
 
         if not entries:
             logger.debug("action_show_dir_size: No entries selected")
-            self.update_status("No file or directory selected")
+            self.notify("No file or directory selected", markup=False)
             return
 
         # For now, only handle single directory
         entry = entries[0]
         if not entry.is_dir:
             logger.debug("action_show_dir_size: Not a directory")
-            self.update_status(f"{entry.name} is a file, not a directory")
+            self.notify(f"{entry.name} is a file, not a directory", markup=False)
             return
 
         # Build the full path
         dir_path = build_path(self.active_panel.remote, file_list.current_path, entry.name)
         logger.debug(f"action_show_dir_size: Getting size for '{dir_path}'")
 
-        # Show a temporary status while calculating
-        self.update_status(f"Calculating size of {entry.name}...")
-
-        # Get size information
-        size_info = rclone_wrapper.get_directory_size(self.rclone_path, self.config_path, dir_path, self.app_config.extra_rclone_flags)
-
-        if size_info:
-            file_count = size_info.get('count', 0)
-            total_size = size_info.get('bytes', 0)
-            logger.debug(f"action_show_dir_size: count={file_count}, bytes={total_size}")
-
-            # Show the modal with the results
-            self.push_screen(DirectorySizeModal(entry.name, file_count, total_size))
-        else:
-            logger.debug("action_show_dir_size: Failed to get size")
-            self.update_status(f"Failed to calculate size of {entry.name}")
+        self.notify(f"Calculating size of {entry.name}...", markup=False)
+        self.run_worker(self._show_dir_size(entry.name, dir_path), group="dirsize", exclusive=True)
 
         logger.debug("action_show_dir_size: END")
         logger.debug("=" * 60)
 
-    def update_status(self, message: str) -> None:
-        """Update the status bar message (deprecated - status bar removed)."""
-        # Status bar has been removed, this method is kept for compatibility
-        pass
+    async def _show_dir_size(self, name: str, dir_path: str) -> None:
+        """Calculate a directory's size and show it."""
+        try:
+            size_info = await rclone_wrapper.get_directory_size(
+                self.rclone_path, self.config_path, dir_path, self.app_config.extra_rclone_flags
+            )
+        except rclone_wrapper.RcloneError as e:
+            self.report_error(f"Failed to calculate size of {name}", e)
+            return
+        self.push_screen(DirectorySizeModal(name, size_info.get('count', 0), size_info.get('bytes', 0)))
+
+    def report_error(self, message: str, error: object) -> None:
+        """Tell the user that something failed, and why."""
+        logger.error(f"{message}: {error}")
+        self.notify(str(error), title=message, severity="error", timeout=10, markup=False)
 
 
 # Helper functions
-def refresh_panel(panel: Optional[FilePanel], rclone_path: str, config_path: str, extra_flags: str = "") -> None:
-    """Refresh the file list in a panel."""
-    if not panel or not panel.file_list:
-        return
-
-    current_path = panel.file_list.current_path
-    try:
-        entries = rclone_wrapper.list_directory(rclone_path, config_path, panel.remote, current_path, extra_flags)
-        panel.file_list.set_entries(entries)
-
-        # Update border title to show current location
-        if entries or current_path == "":
-            # Successfully loaded
-            panel.file_list.border_title = f"{panel.remote}:{current_path}" if current_path else f"{panel.remote}:/"
-        else:
-            # Empty directory or error
-            panel.file_list.border_title = f"{panel.remote}:{current_path} [dim](empty or error)[/dim]"
-    except Exception as e:
-        # Handle any errors during listing
-        panel.file_list.set_entries([])
-        panel.file_list.border_title = f"{panel.remote} [red](error)[/red]"
-
-
 def navigate_up(current_path: str) -> str:
     """Navigate up one directory level."""
     if not current_path:
